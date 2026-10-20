@@ -1,10 +1,11 @@
 """Username and password login for the reading pages.
 
 Accounts live in .runtime/users.json with scrypt hashes and are managed with
-`relay-page user …`. A successful login sets a signed, HttpOnly session cookie for
-90 days. The cookie carries a fingerprint of the account's password hash, so a new
-password logs that account out everywhere; deleting .runtime/secret.key logs out
-every browser. Failed logins are limited per client address and site-wide.
+`relay-page user …`. A one-day signed session is renewed with an HttpOnly refresh
+cookie, valid for a year since its last use. Refresh tokens rotate and only their
+keyed hashes live on disk. Password changes, account deletion and logout revoke
+the associated sessions; replacing .runtime/secret.key logs out every browser.
+Failed logins are limited per client address and site-wide.
 """
 from __future__ import annotations
 
@@ -19,12 +20,18 @@ import tempfile
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 SESSION_COOKIE = "rp_session"
-SESSION_SECONDS = 90 * 86400
+SESSION_SECONDS = 86400
+REFRESH_COOKIE = "rp_refresh"
+REFRESH_SECONDS = 365 * 86400
+REFRESH_GRACE_SECONDS = 30
+MAX_REFRESH_SESSIONS = 20
+REFRESH_TOKEN = re.compile(r"^r1\.([a-f0-9]{32})\.[A-Za-z0-9_-]{43}$")
 USERNAME = re.compile(r"^[a-z0-9_-]{1,32}$")
 PASSWORD_MIN_LENGTH = 8
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**15, 8, 1
@@ -159,21 +166,32 @@ class Users:
         return verify_password(stored, password)
 
 
-def make_session(secret: bytes, username: str, stored_hash: str, now: float | None = None) -> str:
+def make_session(
+    secret: bytes, username: str, stored_hash: str, now: float | None = None,
+    *, session_id: str | None = None,
+) -> str:
     expires = int((time.time() if now is None else now) + SESSION_SECONDS)
-    payload = f"s2.{username}.{expires}.{fingerprint(stored_hash)}"
+    payload = (
+        f"s3.{username}.{expires}.{fingerprint(stored_hash)}.{session_id}"
+        if session_id else f"s2.{username}.{expires}.{fingerprint(stored_hash)}"
+    )
     return f"{payload}.{_sign(secret, payload)}"
 
 
-def check_session(secret: bytes, value: str | None, users: Users, now: float | None = None) -> str | None:
+def check_session(
+    secret: bytes, value: str | None, users: Users, now: float | None = None,
+    *, sessions: RefreshSessions | None = None,
+) -> str | None:
     """The account behind a valid cookie; a deleted account or new password ends it."""
-    if not value:
+    if not value or not value.isascii():
         return None
     parts = value.split(".")
-    if len(parts) != 5 or parts[0] != "s2" or not USERNAME.match(parts[1]):
+    if not ((len(parts) == 5 and parts[0] == "s2") or (len(parts) == 6 and parts[0] == "s3")):
         return None
-    payload = ".".join(parts[:4])
-    if not hmac.compare_digest(_sign(secret, payload), parts[4]):
+    if not USERNAME.fullmatch(parts[1]):
+        return None
+    payload = ".".join(parts[:-1])
+    if not hmac.compare_digest(_sign(secret, payload), parts[-1]):
         return None
     try:
         expires = int(parts[2])
@@ -184,7 +202,134 @@ def check_session(secret: bytes, value: str | None, users: Users, now: float | N
     stored = users.hash_of(parts[1])
     if stored is None or not hmac.compare_digest(fingerprint(stored), parts[3]):
         return None
+    if parts[0] == "s3" and (sessions is None or not sessions.active(parts[4], parts[1], now=now)):
+        return None
     return parts[1]
+
+
+@dataclass(frozen=True)
+class RefreshedSession:
+    username: str
+    session_id: str
+    token: str | None
+
+
+class RefreshSessions:
+    """Bounded, revocable browser sessions. One server owns this private file."""
+
+    def __init__(self, path: Path, users: Users, secret: bytes) -> None:
+        self.path = path
+        self.users = users
+        self.secret = secret
+        self._lock = threading.Lock()
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        return sessions if isinstance(sessions, dict) else {}
+
+    def _save(self, sessions: dict[str, Any]) -> None:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".sessions-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"sessions": sessions}, handle, indent=1)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.path)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+
+    def _digest(self, token: str) -> str:
+        return hmac.new(self.secret, token.encode(), hashlib.sha256).hexdigest()
+
+    def _valid(self, record: Any, now: float) -> bool:
+        if not isinstance(record, dict):
+            return False
+        expiry = record.get("expires_at")
+        if not isinstance(expiry, (int, float)) or expiry <= now:
+            return False
+        if not isinstance(record.get("username"), str) or not isinstance(record.get("fingerprint"), str):
+            return False
+        stored = self.users.hash_of(record.get("username", ""))
+        return stored is not None and hmac.compare_digest(fingerprint(stored), record.get("fingerprint", ""))
+
+    def create(self, username: str, stored_hash: str, now: float | None = None) -> RefreshedSession | None:
+        now = time.time() if now is None else now
+        with self._lock:
+            if self.users.hash_of(username) != stored_hash:
+                return None
+            sessions = {key: record for key, record in self._load().items() if self._valid(record, now)}
+            owned = sorted(
+                (key for key, record in sessions.items() if record["username"] == username),
+                key=lambda key: sessions[key]["updated_at"],
+            )
+            for key in owned[:max(0, len(owned) - MAX_REFRESH_SESSIONS + 1)]:
+                del sessions[key]
+            session_id = secrets.token_hex(16)
+            token = f"r1.{session_id}.{secrets.token_urlsafe(32)}"
+            sessions[session_id] = {
+                "username": username, "fingerprint": fingerprint(stored_hash),
+                "digest": self._digest(token), "previous_digest": "", "previous_until": 0,
+                "expires_at": int(now + REFRESH_SECONDS), "updated_at": now,
+            }
+            self._save(sessions)
+            return RefreshedSession(username, session_id, token)
+
+    def active(self, session_id: str, username: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self._lock:
+            record = self._load().get(session_id)
+            return self._valid(record, now) and record["username"] == username
+
+    def rotate(self, token: str | None, now: float | None = None) -> RefreshedSession | None:
+        match = REFRESH_TOKEN.fullmatch(token or "")
+        if match is None:
+            return None
+        now = time.time() if now is None else now
+        session_id = match[1]
+        with self._lock:
+            sessions = self._load()
+            record = sessions.get(session_id)
+            if not self._valid(record, now):
+                return None
+            digest = self._digest(token or "")
+            if hmac.compare_digest(record["digest"], digest):
+                fresh = f"r1.{session_id}.{secrets.token_urlsafe(32)}"
+                record.update(
+                    previous_digest=record["digest"], previous_until=now + REFRESH_GRACE_SECONDS,
+                    digest=self._digest(fresh), expires_at=int(now + REFRESH_SECONDS), updated_at=now,
+                )
+                self._save({key: value for key, value in sessions.items() if self._valid(value, now)})
+                return RefreshedSession(record["username"], session_id, fresh)
+            if record.get("previous_until", 0) > now and hmac.compare_digest(record.get("previous_digest", ""), digest):
+                # Concurrent page/image requests may arrive with the preceding cookie.
+                # Do not overwrite the fresh refresh cookie with another rotation.
+                return RefreshedSession(record["username"], session_id, None)
+            return None
+
+    def revoke_session(self, session_id: str) -> None:
+        with self._lock:
+            sessions = self._load()
+            if sessions.pop(session_id, None) is not None:
+                self._save(sessions)
+
+    def revoke(self, token: str | None) -> None:
+        match = REFRESH_TOKEN.fullmatch(token or "")
+        if match is None:
+            return
+        with self._lock:
+            sessions = self._load()
+            record = sessions.get(match[1])
+            if record is None:
+                return
+            digest = self._digest(token or "")
+            if any(hmac.compare_digest(record.get(key, ""), digest) for key in ("digest", "previous_digest")):
+                del sessions[match[1]]
+                self._save(sessions)
 
 
 class FailureLimiter:

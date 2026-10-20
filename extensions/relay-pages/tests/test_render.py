@@ -89,13 +89,37 @@ class ComponentTests(unittest.TestCase):
         self.assertIn("&lt;b&gt;x&lt;/b&gt;", body)
         self.assertIn('<span class="rp-code-lang">text</span>', body)
 
-    def test_mark_task_lists_footnotes_and_line_breaks(self) -> None:
+    def test_mark_task_lists_and_footnotes(self) -> None:
         body = render("==重点== and a == b == c\n\n- [x] done\n- [ ] todo\n\nnote[^1]\nnext line\n\n[^1]: text\n").body_html
         self.assertIn("<mark>重点</mark>", body)
         self.assertIn("a == b == c", body)
         self.assertIn('class="task-list-item-checkbox"', body)
         self.assertIn('class="footnotes"', body)
-        self.assertIn("<br>", body)
+
+
+class LineBreakTests(unittest.TestCase):
+    def test_source_wrapping_does_not_force_line_breaks(self) -> None:
+        source = (
+            "**Short version:** A year gives people time to\n"
+            "arrive and to leave. Your refusals also cut the\n"
+            "weakest part of my draft.\n"
+        )
+        body = render(source).body_html
+        self.assertNotIn("<br>", body)
+        self.assertIn("time to\narrive", body)
+        self.assertEqual(body.count("<p>"), 1)
+
+    def test_explicit_line_breaks_and_paragraphs_are_preserved(self) -> None:
+        for ending in ("  ", "\\"):
+            with self.subTest(ending=ending):
+                body = render(f"first{ending}\nsecond\n\nnext paragraph\n").body_html
+                self.assertEqual(body, "<p>first<br>\nsecond</p>\n<p>next paragraph</p>\n")
+
+    def test_code_block_line_breaks_are_preserved(self) -> None:
+        for source in ("```text\nfirst\nsecond\n```\n", "    first\n    second\n"):
+            with self.subTest(source=source):
+                body = render(source).body_html
+                self.assertIn("<pre><code>first\nsecond</code></pre>", body)
 
 
 class SafetyTests(unittest.TestCase):

@@ -4,12 +4,19 @@ import json
 import stat
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from relay_pages import store
 from relay_pages.auth import (
+    MAX_REFRESH_SESSIONS,
+    REFRESH_GRACE_SECONDS,
+    REFRESH_SECONDS,
+    SESSION_SECONDS,
     FailureLimiter,
+    RefreshSessions,
     Users,
     check_session,
     generate_password,
@@ -18,7 +25,7 @@ from relay_pages.auth import (
     make_session,
     verify_password,
 )
-from relay_pages.config import Settings, parse_ttl
+from relay_pages.config import Settings, load_settings, parse_ttl
 
 
 def make_settings(root: Path) -> Settings:
@@ -29,7 +36,7 @@ def make_settings(root: Path) -> Settings:
         runtime_dir=root / ".runtime",
         static_dir=Path(__file__).resolve().parent.parent / "static",
         gateway_dir=root / "gateway",
-        default_ttl=7 * 86400,
+        default_ttl=None,
         bot_tokens={"default": "token-default", "2": "token-2"},
     )
 
@@ -88,7 +95,7 @@ class SessionTests(unittest.TestCase):
         self.users.set_password("other", "other password")
         self.assertIsNone(check_session(self.secret, cookie.replace("s2.owner.", "s2.other."), self.users, now=1001))
         self.assertIsNone(check_session(b"x" * 32, cookie, self.users, now=1001))
-        self.assertIsNone(check_session(self.secret, cookie, self.users, now=1000 + 91 * 86400))
+        self.assertIsNone(check_session(self.secret, cookie, self.users, now=1000 + SESSION_SECONDS))
         self.assertIsNone(check_session(self.secret, "garbage", self.users))
         self.assertIsNone(check_session(self.secret, None, self.users))
 
@@ -124,7 +131,91 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
 
+class RefreshSessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.users = Users(self.root / "users.json")
+        self.users.set_password("owner", "first password")
+        self.stored = self.users.hash_of("owner") or ""
+        self.secret = b"k" * 32
+        self.path = self.root / "sessions.json"
+        self.sessions = RefreshSessions(self.path, self.users, self.secret)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_private_hashed_tokens_rotate_and_survive_a_restart(self) -> None:
+        first = self.sessions.create("owner", self.stored, now=1000)
+        self.assertIsNotNone(first)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertNotIn(first.token, self.path.read_text())
+        self.assertNotIn(self.stored, self.path.read_text())
+        second = self.sessions.rotate(first.token, now=1001)
+        self.assertEqual((second.username, second.session_id), ("owner", first.session_id))
+        self.assertNotEqual(second.token, first.token)
+        self.assertIsNone(self.sessions.rotate(first.token, now=1001 + REFRESH_GRACE_SECONDS))
+        restarted = RefreshSessions(self.path, self.users, self.secret)
+        self.assertIsNotNone(restarted.rotate(second.token, now=2000))
+
+    def test_simultaneous_refreshes_share_the_rotation_without_replacing_its_cookie(self) -> None:
+        first = self.sessions.create("owner", self.stored, now=1000)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: self.sessions.rotate(first.token, now=1001), range(8)))
+        self.assertTrue(all(result and result.session_id == first.session_id for result in results))
+        rotated = [result.token for result in results if result.token]
+        self.assertEqual(len(rotated), 1)
+        self.assertIsNotNone(self.sessions.rotate(rotated[0], now=1100))
+
+    def test_expiry_slides_only_with_a_valid_current_refresh_token(self) -> None:
+        first = self.sessions.create("owner", self.stored, now=1000)
+        self.assertIsNone(self.sessions.rotate(first.token[:-1] + ("x" if first.token[-1] != "x" else "y"), now=1001))
+        self.assertIsNone(self.sessions.rotate("garbage", now=1001))
+        renewed = self.sessions.rotate(first.token, now=1000 + REFRESH_SECONDS - 1)
+        self.assertIsNotNone(renewed)
+        self.assertIsNotNone(self.sessions.rotate(renewed.token, now=1000 + REFRESH_SECONDS + 1))
+        unused = self.sessions.create("owner", self.stored, now=1000)
+        self.assertIsNone(self.sessions.rotate(unused.token, now=1000 + REFRESH_SECONDS))
+
+    def test_logout_revokes_access_and_refresh_for_only_that_browser(self) -> None:
+        first = self.sessions.create("owner", self.stored, now=1000)
+        other = self.sessions.create("owner", self.stored, now=1000)
+        access = make_session(self.secret, "owner", self.stored, now=1000, session_id=first.session_id)
+        self.assertEqual(check_session(self.secret, access, self.users, now=1001, sessions=self.sessions), "owner")
+        self.sessions.revoke(first.token)
+        self.assertIsNone(check_session(self.secret, access, self.users, now=1001, sessions=self.sessions))
+        self.assertIsNone(self.sessions.rotate(first.token, now=1001))
+        self.assertIsNotNone(self.sessions.rotate(other.token, now=1001))
+
+    def test_account_changes_and_signing_key_changes_disable_refresh(self) -> None:
+        first = self.sessions.create("owner", self.stored, now=1000)
+        changed_key = RefreshSessions(self.path, self.users, b"z" * 32)
+        self.assertIsNone(changed_key.rotate(first.token, now=1001))
+        self.users.set_password("owner", "second password")
+        self.assertIsNone(self.sessions.rotate(first.token, now=1001))
+        self.assertIsNone(self.sessions.create("owner", self.stored, now=1001))
+        second = self.sessions.create("owner", self.users.hash_of("owner"), now=1001)
+        self.users.delete("owner")
+        self.assertIsNone(self.sessions.rotate(second.token, now=1002))
+
+    def test_browser_sessions_are_bounded_and_expired_records_are_pruned(self) -> None:
+        first = self.sessions.create("owner", self.stored, now=1000)
+        for second in range(MAX_REFRESH_SESSIONS):
+            self.sessions.create("owner", self.stored, now=1001 + second)
+        self.assertEqual(len(json.loads(self.path.read_text())["sessions"]), MAX_REFRESH_SESSIONS)
+        self.assertIsNone(self.sessions.rotate(first.token, now=1100))
+        self.sessions.create("owner", self.stored, now=2000 + REFRESH_SECONDS)
+        self.assertEqual(len(json.loads(self.path.read_text())["sessions"]), 1)
+
+
 class StoreTests(unittest.TestCase):
+    def test_default_lifetime_is_permanent_with_an_optional_configured_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, patch.dict("os.environ", {}, clear=True):
+            root = Path(temporary)
+            self.assertIsNone(load_settings(root).default_ttl)
+            (root / ".env").write_text("RELAY_PAGES_DEFAULT_TTL=12h\n")
+            self.assertEqual(load_settings(root).default_ttl, 12 * 3600)
+
     def test_publish_writes_private_files_and_lists_newest_first(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             settings = make_settings(Path(temporary))

@@ -97,7 +97,7 @@ def load_settings(project_dir: Path = PROJECT_DIR) -> Settings:
         runtime_dir=Path(setting("RELAY_PAGES_RUNTIME_DIR", str(project_dir / ".runtime"))),
         static_dir=project_dir / "static",
         gateway_dir=gateway_dir,
-        default_ttl=parse_ttl(setting("RELAY_PAGES_DEFAULT_TTL", "7d")),
+        default_ttl=parse_ttl(setting("RELAY_PAGES_DEFAULT_TTL", "forever")),
         bot_tokens=tokens,
         bot_api_base=(gateway.get("TELEGRAM_LOCAL_API_URL") or "https://api.telegram.org").rstrip("/"),
     )

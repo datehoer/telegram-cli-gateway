@@ -151,7 +151,8 @@ def _render_code(code: str, info: str) -> str:
 
 @lru_cache(maxsize=1)
 def _markdown() -> MarkdownIt:
-    md = MarkdownIt("commonmark", {"html": False, "breaks": True, "typographer": False})
+    # Let source-wrapped paragraphs reflow to the reader's screen width.
+    md = MarkdownIt("commonmark", {"html": False, "breaks": False, "typographer": False})
     md.use(gfm_plugin)
     md.use(_mark_plugin)
     rules = md.add_render_rule

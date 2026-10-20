@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     publish = commands.add_parser("publish", help="publish Markdown (file or stdin) and print the page URL")
     publish.add_argument("file", nargs="?", help="Markdown file; '-' or omitted reads stdin")
     publish.add_argument("--title", help="page title (default: the first '# ' heading)")
-    publish.add_argument("--ttl", help="lifetime: 7d, 12h, 30m or forever (default 7d)")
+    publish.add_argument("--ttl", help="lifetime: 7d, 12h, 30m or forever (default: configured lifetime, forever if unset)")
     publish.add_argument("--bot", help="bot key or @username for the header (default: detected)")
     publish.add_argument("--author", help="name shown in the header (default: the CLI, e.g. Claude)")
     publish.add_argument("--json", action="store_true", help="print JSON instead of the bare URL")

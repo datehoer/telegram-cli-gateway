@@ -20,9 +20,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import store, telegram, templates
 from .auth import (
+    REFRESH_COOKIE,
+    REFRESH_SECONDS,
     SESSION_COOKIE,
     SESSION_SECONDS,
     FailureLimiter,
+    RefreshSessions,
     Users,
     check_session,
     load_secret,
@@ -58,6 +61,7 @@ class RelayPagesApp:
         self.settings = settings
         self.secret = load_secret(settings.secret_path)
         self.users = Users(settings.users_path)
+        self.sessions = RefreshSessions(settings.runtime_dir / "sessions.json", self.users, self.secret)
         self.failures = FailureLimiter()
         self.assets = asset_map(settings)
         digest = hashlib.sha256()
@@ -73,6 +77,10 @@ class Handler(BaseHTTPRequestHandler):
     app: RelayPagesApp  # set on the subclass made by make_server
 
     # ---- plumbing -------------------------------------------------------------
+    def handle_one_request(self) -> None:
+        self._auth_cookies: list[str] = []
+        super().handle_one_request()
+
     def log_message(self, format: str, *args: Any) -> None:
         line = re.sub(r"\?[^\s\"]*", "", format % args)
         LOGGER.info("%s %s", self._address(), line)
@@ -103,20 +111,51 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
+        for cookie in self._auth_cookies:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _user(self) -> str | None:
+    def _cookies(self) -> SimpleCookie:
         raw = self.headers.get("Cookie")
-        if not raw:
-            return None
         try:
-            cookie = SimpleCookie(raw)
+            return SimpleCookie(raw or "")
         except CookieError:
+            return SimpleCookie()
+
+    def _set_session(self, username: str, stored: str, session_id: str, refresh: str | None) -> None:
+        value = make_session(self.app.secret, username, stored, session_id=session_id)
+        self._auth_cookies.append(
+            f"{SESSION_COOKIE}={value}; Path=/; Max-Age={SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax"
+        )
+        if refresh is not None:
+            self._auth_cookies.append(
+                f"{REFRESH_COOKIE}={refresh}; Path=/; Max-Age={REFRESH_SECONDS}; HttpOnly; Secure; SameSite=Lax"
+            )
+
+    def _user(self) -> str | None:
+        cookies = self._cookies()
+        session = cookies[SESSION_COOKIE].value if SESSION_COOKIE in cookies else None
+        username = check_session(self.app.secret, session, self.app.users, sessions=self.app.sessions)
+        if username is not None:
+            if session and session.startswith("s2."):
+                # Upgrade existing 90-day cookies without another password prompt.
+                stored = self.app.users.hash_of(username)
+                created = self.app.sessions.create(username, stored) if stored else None
+                if created is None:
+                    return None
+                self._set_session(username, stored, created.session_id, created.token)
+            return username
+        refresh = cookies[REFRESH_COOKIE].value if REFRESH_COOKIE in cookies else None
+        renewed = self.app.sessions.rotate(refresh)
+        if renewed is None:
             return None
-        morsel = cookie.get(SESSION_COOKIE)
-        return check_session(self.app.secret, morsel.value if morsel else None, self.app.users)
+        stored = self.app.users.hash_of(renewed.username)
+        if stored is None:
+            return None
+        self._set_session(renewed.username, stored, renewed.session_id, renewed.token)
+        return renewed.username
 
     def _not_found(self) -> None:
         self._send(
@@ -257,18 +296,28 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         self.app.failures.clear(address)
-        cookie = (
-            f"{SESSION_COOKIE}={make_session(self.app.secret, username, stored)}; Path=/; "
-            f"Max-Age={SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax"
-        )
-        self._send(HTTPStatus.SEE_OTHER, "", headers={"Location": next_path, "Set-Cookie": cookie})
+        created = self.app.sessions.create(username, stored)
+        if created is None:
+            self._send(HTTPStatus.UNAUTHORIZED, templates.login(next_path, error="Wrong username or password."))
+            return
+        self._set_session(username, stored, created.session_id, created.token)
+        self._send(HTTPStatus.SEE_OTHER, "", headers={"Location": next_path})
 
     def _logout(self) -> None:
         if not self._same_origin():
             self._send(HTTPStatus.FORBIDDEN, templates.login("/"))
             return
-        cookie = f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
-        self._send(HTTPStatus.SEE_OTHER, "", headers={"Location": "/", "Set-Cookie": cookie})
+        cookies = self._cookies()
+        session = cookies[SESSION_COOKIE].value if SESSION_COOKIE in cookies else None
+        if check_session(self.app.secret, session, self.app.users, sessions=self.app.sessions):
+            if session and session.startswith("s3."):
+                self.app.sessions.revoke_session(session.split(".")[4])
+        self.app.sessions.revoke(cookies[REFRESH_COOKIE].value if REFRESH_COOKIE in cookies else None)
+        self._auth_cookies = [
+            f"{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+            for name in (SESSION_COOKIE, REFRESH_COOKIE)
+        ]
+        self._send(HTTPStatus.SEE_OTHER, "", headers={"Location": "/"})
 
 
 def _prune_loop(settings: Settings, stop: threading.Event) -> None:
