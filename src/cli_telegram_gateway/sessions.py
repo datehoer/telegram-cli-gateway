@@ -148,7 +148,9 @@ class SessionManager:
         return CliSession.from_dict(raw) if raw else None
 
     def is_alive(self, session: CliSession) -> bool:
-        return bool(session.external_id)
+        return (
+            session.cli == "dsh" and session.backend == "headless-json"
+        ) or bool(session.external_id)
 
     @staticmethod
     def _entrance_key(chat_id: int, bot_key: str) -> str:
@@ -165,7 +167,7 @@ class SessionManager:
         cwd: Path,
         chat_id: int,
         backend: str,
-        external_id: str,
+        external_id: str | None,
         bot_key: str = "default",
     ) -> CliSession:
         if cli not in self.config.cli_commands:
@@ -201,7 +203,7 @@ class SessionManager:
             cwd,
             chat_id,
             backend="headless-json",
-            external_id=str(uuid.uuid4()),
+            external_id=None if cli == "dsh" else str(uuid.uuid4()),
             bot_key=bot_key,
         )
 
@@ -215,19 +217,19 @@ class SessionManager:
             self._save_state()
             return session.turn_count
 
-    def rotate_external_id(self, session_id: str) -> str:
+    def rotate_external_id(self, session_id: str) -> str | None:
         """Give a headless session a new external_id and reset turn_count, so the
         next start_turn opens a fresh context in first-turn mode (used by /clear)."""
         with self._lock:
             session = self._session_from_state(session_id)
             if not session:
                 raise SessionError(f"session not found: {session_id}")
-            session.external_id = str(uuid.uuid4())
+            session.external_id = None if session.cli == "dsh" else str(uuid.uuid4())
             session.turn_count = 0
             session.usage = None
             self._state["sessions"][session_id] = asdict(session)
             self._save_state()
-            return str(session.external_id)
+            return session.external_id
 
     def update_backend(self, session_id: str, backend: str, external_id: str) -> CliSession:
         with self._lock:

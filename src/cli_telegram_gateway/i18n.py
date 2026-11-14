@@ -42,6 +42,17 @@ def N_(text: str) -> str:
 
 
 ZH: dict[str, str] = {
+    # DeepSeek Harness CLI
+    "DSH returned an invalid native session ID.": "DSH 返回了无效的原生会话 ID。",
+    "DSH returned a different native session ID; the session was not switched.": "DSH 返回了不同的原生会话 ID，当前会话未切换。",
+    "DSH exited without a terminal result. Check its local CLI diagnostics before retrying.": "DSH 已退出但未返回最终结果，请先检查本地 CLI 诊断再重试。",
+    "DSH could not resume this native session. Use /clear to start a new conversation.": "DSH 无法恢复该原生会话，请用 /clear 开始新对话。",
+    "DSH provider authentication failed. Check the local DSH credentials.": "DSH 提供方认证失败，请检查本机 DSH 凭据。",
+    "DSH failed. Check its local CLI diagnostics before retrying.": "DSH 运行失败，请先检查本机 CLI 诊断再重试。",
+    "DSH was interrupted before saving a native session ID. Use /cancel, then send a new task.": "DSH 在保存原生会话 ID 前中断，请先用 /cancel 放弃恢复，再发送新任务。",
+    "DSH model selection is owned by its native profile; this gateway cannot change it per session.": "DSH 模型由其原生 profile 管理，本 gateway 无法按会话切换。",
+    "DSH reasoning effort is owned by its native profile; this gateway cannot change it per session.": "DSH 推理力度由其原生 profile 管理，本 gateway 无法按会话切换。",
+    "DSH model and reasoning selection are owned by its native profile, not this gateway.": "DSH 的模型和推理设置由原生 profile 管理，不属于本 gateway。",
     # app.py
     """Remote CLI gateway
 
@@ -291,6 +302,7 @@ Size {size:.1f} MiB / limit {limit:.0f} MiB""": "产物超过 Telegram 发送上
     "Started context compaction for {session}.": "已触发 {session} 的上下文压缩。",
     "Compacting {session}'s context…": "正在压缩 {session} 的上下文…",
     "{session} uses Claude's automatic compaction (--autocompact); manual /compact exists only in interactive mode, not headless.": "{session} 使用 Claude 的 --autocompact 自动压缩；手动 /compact 仅交互模式可用，headless 下没有。",
+    "{session} uses DSH headless sessions, which do not expose manual compaction. Use /clear to start over.": "{session} 使用 DSH headless 会话，未提供手动压缩；需要重置可用 /clear 开新对话。",
     "{session} (Grok) has no manual compaction; Grok compacts automatically near 85% context. Use /clear to start over.": "{session}（Grok）无手动压缩；上下文接近 85% 时 Grok 会自动压缩。需要重置可 /clear 开新对话。",
     "Compaction interrupted.": "压缩已中断。",
     "{session}: {result}": "{session}：{result}",

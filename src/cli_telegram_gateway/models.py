@@ -61,6 +61,10 @@ def list_models(cli: str, command: tuple[str, ...]) -> list[str]:
         return _list_grok_models(command)
     if cli == "pi":
         return _list_pi_models(command)
+    if cli == "dsh":
+        # DSH headless reads the native profile/session selection and exposes no
+        # per-invocation model switch. The gateway must not pretend otherwise.
+        return []
     return []
 
 

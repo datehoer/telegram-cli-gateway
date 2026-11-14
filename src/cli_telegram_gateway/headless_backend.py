@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import logging
+import re
 import selectors
 import subprocess
 import threading
@@ -246,9 +247,9 @@ class HeadlessBackend:
         text: str,
         attachments: tuple[Attachment, ...] = (),
     ) -> str:
-        if session.cli not in {"claude", "grok", "pi"}:
+        if session.cli not in {"claude", "grok", "pi", "dsh"}:
             raise HeadlessBackendError(f"unsupported headless CLI: {session.cli}")
-        if not session.external_id:
+        if not session.external_id and session.cli != "dsh":
             raise HeadlessBackendError("headless session has no external session ID")
         streams_input = session.cli == "claude"
         with self._lock:
@@ -434,6 +435,24 @@ class HeadlessBackend:
         first_turn = session.turn_count == 0
         external_id = session.external_id or ""
         model_args = ["--model", session.model] if session.model else []
+        if session.cli == "dsh":
+            if session.model or session.effort:
+                raise HeadlessBackendError(
+                    tr("DSH model and reasoning selection are owned by its native profile, not this gateway.")
+                )
+            session_args = ["--session-id", external_id] if external_id else []
+            return [
+                *base,
+                "--profile",
+                "headless",
+                "--json",
+                "--permission-mode",
+                "danger-full-access",
+                "--approval-policy",
+                "never",
+                *session_args,
+                self._attachment_prompt(text, attachments),
+            ]
         if session.cli == "claude":
             # The prompt goes to stdin, which stays open for messages sent mid-turn.
             session_args = ["--session-id", external_id] if first_turn else ["--resume", external_id]
@@ -519,6 +538,8 @@ class HeadlessBackend:
         emitted_text = False
         tool_json_parts: dict[int, list[str]] = {}
         message: dict[str, str] = {}
+        external_id = session.external_id
+        native_mismatch = False
 
         def emit_final_messages() -> None:
             for data in final_messages:
@@ -540,6 +561,16 @@ class HeadlessBackend:
                         continue
                     events = self._parse_event(session.cli, value, tool_json_parts, emitted_text, message)
                     for kind, data in events:
+                        if kind == "native_session":
+                            if external_id and external_id != data:
+                                terminal_result = (
+                                    "error",
+                                    tr("DSH returned a different native session ID; the session was not switched."),
+                                )
+                                native_mismatch = True
+                                self._terminate_process(process)
+                                break
+                            external_id = data
                         if (kind == "delta" and data) or (kind == "message_delta" and data["delta"]):
                             emitted_text = True
                         if kind in {"input_capabilities", "input_lifecycle"}:
@@ -568,8 +599,10 @@ class HeadlessBackend:
                                 turn_input.on_result()
                         else:
                             if kind == "usage":
-                                data = {**data, "external_id": session.external_id}
+                                data = {**data, "external_id": external_id}
                             self.on_event(session.session_id, turn_id, kind, data)
+                    if native_mismatch:
+                        break
             return_code = process.wait()
             stderr_thread.join(timeout=2)
             with self._lock:
@@ -585,7 +618,10 @@ class HeadlessBackend:
                 # mode can exit 0 after an assistant message with stopReason=error.
                 self.on_event(session.session_id, turn_id, *terminal_result)
             elif return_code == 0:
-                self.on_event(session.session_id, turn_id, "completed", None)
+                if session.cli == "dsh":
+                    self.on_event(session.session_id, turn_id, "error", tr("DSH exited without a terminal result. Check its local CLI diagnostics before retrying."))
+                else:
+                    self.on_event(session.session_id, turn_id, "completed", None)
             else:
                 # A nonzero exit without an error event: killed by a signal (gateway
                 # restart or shutdown, OOM) or an abnormal CLI exit. Exit-code conventions
@@ -620,11 +656,72 @@ class HeadlessBackend:
     ) -> list[tuple[str, Any]]:
         usage = headless_usage(cli, value)
         events: list[tuple[str, Any]] = [("usage", usage)] if usage else []
+        if cli == "dsh":
+            return events + self._parse_dsh_event(value, message if message is not None else {})
         if cli in {"claude", "grok"}:
             # Only Claude's result has been verified to repeat just its last message.
             tracked = message if cli == "claude" else None
             return events + self._parse_anthropic_event(value, tool_json_parts, emitted_text, tracked)
         return events + self._parse_pi_event(value, emitted_text)
+
+    def _parse_dsh_event(
+        self, value: dict[str, Any], state: dict[str, str]
+    ) -> list[tuple[str, Any]]:
+        value_type = value.get("type")
+        if value_type == "session":
+            native_id = value.get("sessionId")
+            if not isinstance(native_id, str) or not native_id:
+                return [("error", tr("DSH returned an invalid native session ID."))]
+            state["dsh_session"] = native_id
+            return [("native_session", native_id)]
+        if value_type == "thinking":
+            text = value.get("text")
+            return [("thinking", text)] if isinstance(text, str) and text else []
+        if value_type == "text":
+            text = value.get("text")
+            return [(
+                "message_delta", {"id": "dsh-response", "delta": text}
+            )] if isinstance(text, str) and text else []
+        if value_type == "tool_call":
+            return [(
+                "command",
+                self._format_tool(str(value.get("tool") or "tool"), value.get("input")),
+            )]
+        if value_type == "tool_result":
+            result = value.get("result")
+            if result is None:
+                return []
+            return [("command_output", self._stringify(result))]
+        if value_type == "error":
+            return [("error", self._dsh_error_detail(str(value.get("message") or "")))]
+        if value_type != "final":
+            return []
+
+        native_id = value.get("sessionId")
+        if isinstance(native_id, str) and native_id:
+            if state.get("dsh_session") and state["dsh_session"] != native_id:
+                return [("error", tr("DSH returned a different native session ID; the session was not switched."))]
+            state["dsh_session"] = native_id
+        reason = value.get("reason")
+        reason_kind = reason.get("kind") if isinstance(reason, dict) else None
+        if reason_kind == "completed":
+            events: list[tuple[str, Any]] = []
+            text = value.get("text")
+            if isinstance(text, str) and text:
+                events.append(("message_completed", {"id": "dsh-response", "text": text}))
+            events.append(("completed", None))
+            return events
+        if reason_kind in {"aborted", "interrupted"}:
+            return [("interrupted", None)]
+        return [("error", self._dsh_error_detail(reason_kind or ""))]
+
+    @staticmethod
+    def _dsh_error_detail(detail: str) -> str:
+        if re.search(r"session .*does not exist|cannot be adopted|recorded in", detail, re.I):
+            return tr("DSH could not resume this native session. Use /clear to start a new conversation.")
+        if re.search(r"api.?key|auth|credential|unauthori[sz]ed|forbidden", detail, re.I):
+            return tr("DSH provider authentication failed. Check the local DSH credentials.")
+        return tr("DSH failed. Check its local CLI diagnostics before retrying.")
 
     def _parse_anthropic_event(
         self,

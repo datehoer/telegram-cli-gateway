@@ -53,6 +53,30 @@ def codex_usage(value: Any) -> dict[str, Any]:
 
 
 def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
+    if cli == "dsh":
+        usage = value.get("usage")
+        if value.get("type") != "status" or value.get("phase") != "step_end" or not isinstance(usage, dict):
+            return {}
+        fields = {
+            "inputTokens": "input_tokens",
+            "outputTokens": "output_tokens",
+            "cacheReadTokens": "cache_read_tokens",
+            "cacheWriteTokens": "cache_write_tokens",
+            "totalTokens": "total_tokens",
+        }
+        result = {
+            target: count for source, target in fields.items()
+            if (count := token_count(usage.get(source))) is not None
+        }
+        input_tokens = result.get("input_tokens")
+        if input_tokens is not None:
+            result["context_tokens"] = (
+                input_tokens
+                + result.get("cache_read_tokens", 0)
+                + result.get("cache_write_tokens", 0)
+            )
+            result["context_basis"] = "request_input"
+        return result
     kind = value.get("type")
     result: dict[str, Any] = {}
     if cli == "pi":

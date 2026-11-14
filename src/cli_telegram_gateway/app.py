@@ -670,6 +670,9 @@ class GatewayApp:
             if not self.sessions.get_in_flight(session.session_id):
                 self._send(chat_id, tr("{session} has no task to resume.", session=session.label))
                 return
+            if session.cli == "dsh" and not session.external_id:
+                self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."))
+                return
             self._send(chat_id, tr("Resuming {session}'s task…", session=session.label))
             self._start_session_turn(chat_id, session, RESUME_PROMPT)
             return
@@ -726,6 +729,9 @@ class GatewayApp:
             session = self._current_or_reply(chat_id)
             if not session:
                 return
+            if session.cli == "dsh":
+                self._send(chat_id, tr("DSH model selection is owned by its native profile; this gateway cannot change it per session."))
+                return
             arg = raw_args.strip()
             if arg:
                 if arg.lower() in {"default", "reset", "clear"}:
@@ -749,6 +755,9 @@ class GatewayApp:
         if command == "effort":
             session = self._current_or_reply(chat_id)
             if not session:
+                return
+            if session.cli == "dsh":
+                self._send(chat_id, tr("DSH reasoning effort is owned by its native profile; this gateway cannot change it per session."))
                 return
             arg = raw_args.strip()
             if arg:
@@ -1787,6 +1796,16 @@ class GatewayApp:
                 ),
             )
             return
+        if session.cli == "dsh":
+            self._send(
+                chat_id,
+                tr(
+                    "{session} uses DSH headless sessions, which do not expose manual compaction. "
+                    "Use /clear to start over.",
+                    session=session.label,
+                ),
+            )
+            return
         self._send(
             chat_id,
             tr(
@@ -2380,6 +2399,9 @@ class GatewayApp:
             resume_failed = self._session_states.get(session_id) == STATE_FAILED
             if session:
                 self._set_session_state(session_id, STATE_INTERRUPTED)
+            if session and session.cli == "dsh" and not session.external_id:
+                self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."), bot_key)
+                continue
             if self.config.auto_resume and session and not resume_failed:
                 with self._bot_scope(bot_key):
                     self._send(
@@ -2409,6 +2431,12 @@ class GatewayApp:
                 return
         session = self.sessions.get(session_id)
         if session:
+            if kind == "native_session" and session.cli == "dsh":
+                with self._state_lock:
+                    view = self._turns.get((session_id, turn_id))
+                    if view and view.status == "running" and not session.archived:
+                        self.sessions.update_backend(session_id, "headless-json", data)
+                return
             if kind == "usage":
                 if isinstance(data, dict):
                     self.sessions.update_usage(

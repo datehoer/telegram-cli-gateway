@@ -1,6 +1,6 @@
 # Telegram CLI Gateway
 
-Drive the Claude Code, Codex, Grok, and Pi CLIs installed on your machine from a single Telegram bot, and switch between multiple persistent sessions.
+Drive the Claude Code, Codex, Grok, Pi, and DeepSeek Harness (`dsh`) CLIs installed on your machine from a single Telegram bot, and switch between multiple persistent sessions.
 
 The product boundary and engineering principles are documented in [`AGENTS.md`](AGENTS.md): this is a thin Telegram control layer over native CLIs, not a general agent platform.
 
@@ -42,7 +42,7 @@ Voice notes reach the CLI as plain OGG files; voice transcription and text-to-sp
 
 ## Permission Mode
 
-All four CLIs run without approval prompts:
+All enabled CLIs run without approval prompts:
 
 - Codex: `approvalPolicy=never`, `sandbox=danger-full-access`
 - Claude Code: `--dangerously-skip-permissions`
@@ -84,7 +84,7 @@ TELEGRAM_MAX_FILE_BYTES=47185920
 AUTO_RESUME=false
 # Optional: an extra direct command extension directory, must be inside ALLOWED_WORKDIRS
 # COMMAND_DIR=/srv/projects/my-commands
-ENABLED_CLIS=claude,codex,grok,pi
+ENABLED_CLIS=claude,codex,grok,pi,dsh
 DEFAULT_CODEX_MODEL=gpt-6-astra
 DEFAULT_CODEX_EFFORT=high
 GATEWAY_LANGUAGE=en
@@ -95,6 +95,14 @@ GATEWAY_LANGUAGE=en
 With `AUTO_RESUME=true`, the gateway automatically continues tasks that were interrupted by an unexpected restart (excluding tasks you stopped with `/interrupt`); the default is `false`, in which case you reply `/resume` to recover manually or `/cancel` to give up.
 
 `ENABLED_CLIS` can restrict one gateway instance to specific CLIs, for example `ENABLED_CLIS=codex`. Disabled CLIs can neither create nor switch sessions, and when Codex is disabled its app-server is not started at all.
+
+DSH uses its native one-shot headless JSON protocol. Set `CLI_DSH` to the installed
+launcher (an absolute path is recommended for systemd), then use `/new dsh`. The first
+event supplies DSH's persisted session ID and later turns resume it with `--session-id`.
+The gateway explicitly selects `danger-full-access` with approval policy `never`, forwards
+attachments as local paths, and leaves the model and reasoning selection in DSH's native
+profile. DSH headless does not expose per-invocation model or effort flags, so Telegram
+`/model` and `/effort` report that limitation instead of pretending to switch them.
 
 `DEFAULT_<CLI>_MODEL` and `DEFAULT_<CLI>_EFFORT` set defaults for that CLI's new sessions; existing sessions also inherit them as long as they have not explicitly overridden them with `/model` or `/effort`. `/model default` and `/effort default` restore inheritance. The Codex settings above use the official model identifier `gpt-6-astra` and `high` reasoning effort, and do not modify the global configuration of other Codex CLIs on the machine.
 

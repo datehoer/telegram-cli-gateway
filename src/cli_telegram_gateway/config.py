@@ -117,7 +117,7 @@ class Config:
     default_workdir: Path
     cli_commands: dict[str, tuple[str, ...]]
     poll_timeout: int
-    enabled_clis: tuple[str, ...] = ("claude", "codex", "grok", "pi")
+    enabled_clis: tuple[str, ...] = ("claude", "codex", "grok", "pi", "dsh")
     stream_update_interval: float = 10.0
     telegram_max_file_bytes: int = 45 * 1024 * 1024
     auto_send_artifacts: str = "off"
@@ -220,7 +220,7 @@ class Config:
             raise ConfigError("DEFAULT_WORKDIR must be inside ALLOWED_WORKDIRS")
 
         commands: dict[str, tuple[str, ...]] = {}
-        known_clis = ("claude", "codex", "grok", "pi")
+        known_clis = ("claude", "codex", "grok", "pi", "dsh")
         for cli_name in known_clis:
             raw_command = values.get(f"CLI_{cli_name.upper()}", cli_name)
             try:
@@ -242,7 +242,7 @@ class Config:
             if (raw_value := values.get(f"DEFAULT_{cli_name.upper()}_EFFORT", "").strip())
         }
 
-        raw_enabled_clis = values.get("ENABLED_CLIS", ",".join(known_clis))
+        raw_enabled_clis = values.get("ENABLED_CLIS", "claude,codex,grok,pi,dsh")
         enabled_clis = tuple(
             dict.fromkeys(
                 item.strip().lower()
