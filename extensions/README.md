@@ -62,6 +62,7 @@ It uses the existing manifest contract and requires no gateway core changes.
 | `max_output_bytes` | ❌ | Trailing bytes of output kept for display, default 16384. Raise it for long-running tasks such as downloads |
 | `enabled` | ❌ | `false` skips the extension (without a warning) |
 | `i18n` | ❌ | Display text per gateway language, for example `{"zh": {"name": …, "usage": …, "description": …}}`. Only `name`, `usage` and `description` can be translated; missing fields fall back to the top-level values |
+| `result_view` | ❌ | `paged` opts into the bounded, gateway-owned category/paging result card; omitted means ordinary text |
 
 ## Plugin Contract
 
@@ -77,6 +78,7 @@ What the gateway passes to the plugin:
 | `TG_WORKDIR` | The resolved `cwd` |
 | `TG_MANIFEST_DIR` | Absolute path of the extension directory |
 | `TG_LANGUAGE` | The gateway language from `GATEWAY_LANGUAGE`: `en` or `zh`. Extensions may use it for their own messages |
+| `TG_RESULT_VIEW` | The manifest's `result_view`, or an empty string |
 | `cwd` | Same as `TG_WORKDIR` |
 
 What the plugin returns to the gateway:
@@ -84,10 +86,27 @@ What the plugin returns to the gateway:
 | Channel | Semantics |
 |---|---|
 | stdout lines starting with `@@PROGRESS <text>` | Progress. Refreshes the progress card in place and **never enters the final output** |
+| One stdout line `@@RESULTS <JSON>` | With `result_view: paged`, supplies data for the gateway's result browser; never displayed as raw JSON |
 | Other stdout | Final output, displayed truncated to `max_output_bytes` from the tail |
 | stderr | Appended to the display on failure; logged on success |
 | Exit code | `0` success, non-zero failure |
 | Absolute paths on stdout | If they are inside `ALLOWED_WORKDIRS` and the file really exists, "send file/image/video" buttons are attached (MP4 is sent as video) |
+
+### Paged results
+
+A `paged` command may emit one JSON object with `title`, `items`, optional
+`category_labels`, `page_size` (1–20, default 5), `initial_category`, and `truncated`.
+Each item has a `category` identifier, `title`, `url`, and optional `password`.
+Identifiers use lowercase letters, digits and underscores (at most 24 characters).
+The packet is limited to 1 MiB, 1,000 items and 16 categories. Duplicate URLs and
+invalid links are discarded; malformed or duplicate packets fail the command.
+
+The gateway creates the category/count buttons and previous/next controls. The
+extension supplies no keyboard definitions or callback handlers. Up to 32 views
+stay in memory for one hour; restarting or eviction expires old buttons. Callbacks
+must match the original user, chat, bot and message, and edit only that card without
+starting another extension process. Result packets never enter artifact detection.
+Ordinary text commands and artifact delivery keep their existing behavior.
 
 Artifact delivery inherits the gateway's existing rules:
 

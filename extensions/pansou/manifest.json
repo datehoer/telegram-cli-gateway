@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "pansou",
+  "name": "PanSou search",
+  "command": "pansou",
+  "usage": "/pansou <keywords> [--type quark] [--limit 5]",
+  "description": "Search cloud-drive shares without an AI call",
+  "i18n": {
+    "zh": {
+      "name": "网盘搜索",
+      "usage": "/pansou <关键词> [--type quark] [--limit 5]",
+      "description": "直接搜索网盘分享，返回标题、链接和提取码"
+    }
+  },
+  "exec": ["python3", "main.py"],
+  "result_view": "paged",
+  "cwd": "/srv/projects/pansou-deploy",
+  "timeout_seconds": 90,
+  "max_output_bytes": 10000
+}

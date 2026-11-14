@@ -137,7 +137,7 @@ class _TurnInput:
 
 
 class HeadlessBackend:
-    """Runs Claude, Grok and Pi in their JSON-producing non-interactive modes."""
+    """Runs native CLIs in their JSON-producing non-interactive modes."""
 
     def __init__(self, commands: dict[str, tuple[str, ...]], on_event: EventHandler) -> None:
         self.commands = commands
@@ -247,9 +247,9 @@ class HeadlessBackend:
         text: str,
         attachments: tuple[Attachment, ...] = (),
     ) -> str:
-        if session.cli not in {"claude", "grok", "pi", "dsh"}:
+        if session.cli not in {"claude", "grok", "pi", "agy", "dsh"}:
             raise HeadlessBackendError(f"unsupported headless CLI: {session.cli}")
-        if not session.external_id and session.cli != "dsh":
+        if not session.external_id and session.cli not in {"agy", "dsh"}:
             raise HeadlessBackendError("headless session has no external session ID")
         streams_input = session.cli == "claude"
         with self._lock:
@@ -453,6 +453,15 @@ class HeadlessBackend:
                 *session_args,
                 self._attachment_prompt(text, attachments),
             ]
+        if session.cli == "agy":
+            # Native IDs are allocated by agy, including after /clear or an early failure.
+            session_args = ["--conversation", external_id] if external_id else []
+            effort_args = ["--effort", session.effort] if session.effort else []
+            return [
+                *base, "--print", self._attachment_prompt(text, attachments),
+                "--output-format", "stream-json", "--disable-slash-commands",
+                "--dangerously-skip-permissions", *session_args, *model_args, *effort_args,
+            ]
         if session.cli == "claude":
             # The prompt goes to stdin, which stays open for messages sent mid-turn.
             session_args = ["--session-id", external_id] if first_turn else ["--resume", external_id]
@@ -565,7 +574,9 @@ class HeadlessBackend:
                             if external_id and external_id != data:
                                 terminal_result = (
                                     "error",
-                                    tr("DSH returned a different native session ID; the session was not switched."),
+                                    tr("AGY returned a different conversation ID; the session was not switched.")
+                                    if session.cli == "agy"
+                                    else tr("DSH returned a different native session ID; the session was not switched."),
                                 )
                                 native_mismatch = True
                                 self._terminate_process(process)
@@ -618,10 +629,14 @@ class HeadlessBackend:
                 # mode can exit 0 after an assistant message with stopReason=error.
                 self.on_event(session.session_id, turn_id, *terminal_result)
             elif return_code == 0:
-                if session.cli == "dsh":
+                if session.cli == "agy":
+                    self.on_event(session.session_id, turn_id, "error", tr("AGY exited without a terminal result. Check its local CLI logs before retrying."))
+                elif session.cli == "dsh":
                     self.on_event(session.session_id, turn_id, "error", tr("DSH exited without a terminal result. Check its local CLI diagnostics before retrying."))
                 else:
                     self.on_event(session.session_id, turn_id, "completed", None)
+            elif session.cli == "agy" and return_code in {1, 2}:
+                self.on_event(session.session_id, turn_id, "error", self._agy_error_detail("\n".join(stderr_parts)))
             else:
                 # A nonzero exit without an error event: killed by a signal (gateway
                 # restart or shutdown, OOM) or an abnormal CLI exit. Exit-code conventions
@@ -654,6 +669,8 @@ class HeadlessBackend:
         emitted_text: bool,
         message: dict[str, str] | None = None,
     ) -> list[tuple[str, Any]]:
+        if cli == "agy":
+            return self._parse_agy_event(value, message if message is not None else {})
         usage = headless_usage(cli, value)
         events: list[tuple[str, Any]] = [("usage", usage)] if usage else []
         if cli == "dsh":
@@ -722,6 +739,69 @@ class HeadlessBackend:
         if re.search(r"api.?key|auth|credential|unauthori[sz]ed|forbidden", detail, re.I):
             return tr("DSH provider authentication failed. Check the local DSH credentials.")
         return tr("DSH failed. Check its local CLI diagnostics before retrying.")
+
+    def _parse_agy_event(self, value: dict[str, Any], state: dict[str, str]) -> list[tuple[str, Any]]:
+        kind = value.get("event")
+        events: list[tuple[str, Any]] = []
+        if kind in {"init", "result"}:
+            payload = value.get("result") if kind == "result" else value
+            if not isinstance(payload, dict):
+                return [("error", self._agy_error_detail(""))]
+            native_id = payload.get("conversation_id")
+            if isinstance(native_id, str) and native_id:
+                try:
+                    uuid.UUID(native_id)
+                except ValueError:
+                    return [("error", self._agy_error_detail(""))]
+                if state.get("agy_conversation") != native_id:
+                    events.append(("native_session", native_id))
+                    state["agy_conversation"] = native_id
+            if kind == "init":
+                return events
+            usage = headless_usage("agy", value)
+            if usage:
+                events.append(("usage", usage))
+            if payload.get("status") != "SUCCESS" or not state.get("agy_conversation"):
+                events.append(("error", self._agy_error_detail(str(payload.get("error") or ""))))
+                return events
+            text = payload.get("response")
+            if isinstance(text, str) and text:
+                # No phase: keep the same live Telegram card and replace its preview.
+                events.append(("message_completed", {"id": "agy-response", "text": text}))
+            events.append(("completed", None))
+            return events
+        if kind != "step_update" or not isinstance(step := value.get("step_update"), dict):
+            return events
+        native_id = step.get("conversation_id")
+        if native_id and state.get("agy_conversation") and native_id != state["agy_conversation"]:
+            return events  # Subagent output must not replace the selected conversation.
+        if step.get("step_type") == "agent_response":
+            if isinstance(text := step.get("text_delta"), str) and text:
+                events.append(("message_delta", {"id": "agy-response", "delta": text}))
+        elif step.get("step_type") == "tool":
+            info = step.get("tool_info")
+            info = info if isinstance(info, dict) else {}
+            name = str(step.get("tool_name") or info.get("name") or "tool")
+            key = f"{step.get('step_index')}:{name}"
+            if state.get("agy_tool") != key:
+                state["agy_tool"] = key
+                events.append(("command", self._format_tool(name, info.get("parameters"))))
+            if step.get("state") == "DONE" and state.get("agy_tool_output") != key:
+                state["agy_tool_output"] = key
+                if isinstance(output := info.get("output"), str) and output:
+                    events.append(("command_output", output[-1200:]))
+        return events
+
+    @staticmethod
+    def _agy_error_detail(detail: str) -> str:
+        # Provider errors can contain OAuth URLs and credentials. Forward categories only.
+        if re.search(r"VALIDATION_REQUIRED|verify your account|validation_url", detail, re.I):
+            return tr("AGY requires Google account verification. Run agy in a terminal and complete the verification.")
+        if re.search(r"authentication required|not authenticated|not logged in|invalid_grant|unauthenticated", detail, re.I):
+            return tr("AGY authentication is required. Sign in with agy in a terminal.")
+        if re.search(r"RESOURCE_EXHAUSTED|quota|rate limit|\b429\b", detail, re.I):
+            return tr("AGY quota or rate limit reached. Wait before retrying.")
+        return tr("AGY failed. Check its local CLI logs and selected model before retrying.")
 
     def _parse_anthropic_event(
         self,

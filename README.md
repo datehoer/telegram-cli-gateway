@@ -1,6 +1,6 @@
 # Telegram CLI Gateway
 
-Drive the Claude Code, Codex, Grok, Pi, and DeepSeek Harness (`dsh`) CLIs installed on your machine from a single Telegram bot, and switch between multiple persistent sessions.
+Drive the Claude Code, Codex, Grok, Pi, DeepSeek Harness (`dsh`), and Antigravity (`agy`) CLIs installed on your machine from a single Telegram bot, and switch between multiple persistent sessions.
 
 The product boundary and engineering principles are documented in [`AGENTS.md`](AGENTS.md): this is a thin Telegram control layer over native CLIs, not a general agent platform.
 
@@ -35,7 +35,7 @@ The product boundary and engineering principles are documented in [`AGENTS.md`](
 - Artifacts are not auto-sent when an answer completes; the card keeps its "send file/image/video" buttons: `AUTO_SEND_ARTIFACTS=off` (default) / `images` (auto-send only images ≤10 MB) / `all` (also send existing files mentioned in the answer, which easily leaks source code along with the artifacts). A background completion in a non-current session never auto-sends files
 - Session IDs, local state, and CLI context are persisted
 - Single-instance file lock
-- Direct command extensions: `extensions/*/manifest.json` declares a command and the gateway spawns a local process directly — no AI call, no session context, no tokens burned. `/commands` lists installed commands and `/help` appends their usage; commands support `@@PROGRESS` lines that refresh in place, and their artifacts automatically get "send file/image/video" buttons. See the contract in [`extensions/README.md`](extensions/README.md)
+- Direct command extensions: `extensions/*/manifest.json` declares a command and the gateway spawns a local process directly — no AI call, no session context, no tokens burned. `/commands` lists installed commands and `/help` appends their usage; commands support `@@PROGRESS` lines that refresh in place, and their artifacts automatically get "send file/image/video" buttons. An opt-in paged result list provides gateway-owned category and paging controls; the local `/pansou` command uses these to browse a cached search in one card. See the contract in [`extensions/README.md`](extensions/README.md)
 - Optional Relay Pages companion: agents publish long replies as private, password-protected reading pages and answer in Telegram with a summary and the link. It runs as its own service and the gateway does not depend on it; see [`extensions/relay-pages/README.md`](extensions/relay-pages/README.md)
 
 Voice notes reach the CLI as plain OGG files; voice transcription and text-to-speech are not wired up yet.
@@ -103,6 +103,28 @@ The gateway explicitly selects `danger-full-access` with approval policy `never`
 attachments as local paths, and leaves the model and reasoning selection in DSH's native
 profile. DSH headless does not expose per-invocation model or effort flags, so Telegram
 `/model` and `/effort` report that limitation instead of pretending to switch them.
+
+Antigravity is opt-in: set `CLI_AGY` to the installed executable (an absolute path is
+recommended for systemd), append `agy` to `ENABLED_CLIS`, and use `/new agy [dir]`.
+`DEFAULT_AGY_MODEL` and `DEFAULT_AGY_EFFORT` work like other CLI defaults. Each task
+runs `agy --print` with streaming JSON and bypass permissions; its returned native
+conversation ID is saved before subsequent turns use `--conversation`. Messages
+received mid-turn queue FIFO. `/clear` starts a new native conversation; `/interrupt`
+terminates the local process group. Interrupted work is never replayed automatically
+by the adapter, and a task without a saved native ID cannot be resumed. Existing
+gateway `AUTO_RESUME` policy applies only when that ID is available. Native histories
+stay with agy; the gateway stores no duplicate transcript. Usage counters are shown
+without treating their total as current context occupancy. Attachments are passed as
+local paths; this does not promise support for every image or media format.
+
+Authentication remains owned by agy. Configure a Gemini API key or an appropriate
+enterprise route for third-party application use. Google documents that wrapping
+agy in applications is not supported under consumer plans; a successful native OAuth
+login or model listing does not establish eligibility for this gateway. See the
+[official FAQ](https://antigravity.google/docs/faq) and
+[authentication guide](https://antigravity.google/docs/install?tab=cli).
+The gateway neither reads nor exports agy's OAuth tokens. If account verification
+is required, it reports the condition without forwarding credential-bearing URLs.
 
 `DEFAULT_<CLI>_MODEL` and `DEFAULT_<CLI>_EFFORT` set defaults for that CLI's new sessions; existing sessions also inherit them as long as they have not explicitly overridden them with `/model` or `/effort`. `/model default` and `/effort default` restore inheritance. The Codex settings above use the official model identifier `gpt-6-astra` and `high` reasoning effort, and do not modify the global configuration of other Codex CLIs on the machine.
 

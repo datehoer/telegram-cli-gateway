@@ -42,6 +42,14 @@ def N_(text: str) -> str:
 
 
 ZH: dict[str, str] = {
+    # Antigravity CLI
+    "AGY returned a different conversation ID; the session was not switched.": "AGY 返回了不同的会话 ID，当前会话未切换。",
+    "AGY exited without a terminal result. Check its local CLI logs before retrying.": "AGY 已退出但未返回最终结果，请先检查本地 CLI 日志再重试。",
+    "AGY requires Google account verification. Run agy in a terminal and complete the verification.": "AGY 需要验证 Google 账号，请在终端运行 agy 并完成账号验证。",
+    "AGY authentication is required. Sign in with agy in a terminal.": "AGY 需要登录，请在终端运行 agy 并完成登录。",
+    "AGY quota or rate limit reached. Wait before retrying.": "AGY 额度不足或触发速率限制，请稍后重试。",
+    "AGY failed. Check its local CLI logs and selected model before retrying.": "AGY 运行失败，请先检查本地 CLI 日志和所选模型再重试。",
+    "AGY was interrupted before saving a conversation ID. Use /cancel, then send a new task.": "AGY 在保存会话 ID 前中断，请先用 /cancel 放弃恢复，再发送新任务。",
     # DeepSeek Harness CLI
     "DSH returned an invalid native session ID.": "DSH 返回了无效的原生会话 ID。",
     "DSH returned a different native session ID; the session was not switched.": "DSH 返回了不同的原生会话 ID，当前会话未切换。",
@@ -53,6 +61,18 @@ ZH: dict[str, str] = {
     "DSH model selection is owned by its native profile; this gateway cannot change it per session.": "DSH 模型由其原生 profile 管理，本 gateway 无法按会话切换。",
     "DSH reasoning effort is owned by its native profile; this gateway cannot change it per session.": "DSH 推理力度由其原生 profile 管理，本 gateway 无法按会话切换。",
     "DSH model and reasoning selection are owned by its native profile, not this gateway.": "DSH 的模型和推理设置由原生 profile 管理，不属于本 gateway。",
+    # Paged command results
+    "All": "全部",
+    "Code: {code}": "提取码：{code}",
+    "Search: {title}": "搜索：{title}",
+    "{category} · {count} links · Page {page}/{pages}": "{category} · {count} 条 · 第 {page}/{pages} 页",
+    "No results for “{title}”.": "没有找到“{title}”的结果。",
+    "First {count} results loaded; narrow your search for more.": "已载入前 {count} 条结果，可缩小搜索范围查找更多。",
+    "‹ Previous": "‹ 上一页",
+    "Next ›": "下一页 ›",
+    "The command returned an invalid result list.": "命令返回的结果列表格式异常。",
+    "These results expired. Run the search command again.": "结果已过期，请重新发送搜索命令。",
+    "Only the person who started this command can use these buttons.": "只有发起这次命令的用户能操作这些按钮。",
     # app.py
     """Remote CLI gateway
 

@@ -29,6 +29,11 @@ from .commands import (
     DirectCommandRunner,
     load_direct_commands,
 )
+from .command_results import (
+    CommandResultView,
+    MAX_RESULT_VIEWS,
+    RESULT_VIEW_TTL,
+)
 from .config import Config, ConfigError
 from .formatting import harden_rich_markdown, split_markdown, split_rich_markdown, stream_segment
 from .headless_backend import HeadlessBackend, HeadlessBackendError
@@ -299,6 +304,7 @@ class GatewayApp:
             warn=lambda message: LOGGER.warning("%s", message),
         )
         self.direct_commands = DirectCommandRunner(config, self.commands)
+        self._command_result_views: dict[str, CommandResultView] = {}
         # CLI output can precede the start RPC response. Buffer it until the
         # turn ID, reply route and recovery record have all been registered.
         self._starting_events: dict[str, list[tuple[str, tuple[Any, ...]]]] = {}
@@ -669,6 +675,9 @@ class GatewayApp:
                 return
             if not self.sessions.get_in_flight(session.session_id):
                 self._send(chat_id, tr("{session} has no task to resume.", session=session.label))
+                return
+            if session.cli == "agy" and not session.external_id:
+                self._send(chat_id, tr("AGY was interrupted before saving a conversation ID. Use /cancel, then send a new task."))
                 return
             if session.cli == "dsh" and not session.external_id:
                 self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."))
@@ -1346,6 +1355,9 @@ class GatewayApp:
                 pass
             return
         action, target = data.split(":", 1)
+        if action == "results":
+            self._handle_result_callback(query_id, target, user_id, chat_id, message_id)
+            return
         if action == "new":
             if target not in self.config.enabled_clis:
                 try:
@@ -2399,6 +2411,9 @@ class GatewayApp:
             resume_failed = self._session_states.get(session_id) == STATE_FAILED
             if session:
                 self._set_session_state(session_id, STATE_INTERRUPTED)
+            if session and session.cli == "agy" and not session.external_id:
+                self._send(chat_id, tr("AGY was interrupted before saving a conversation ID. Use /cancel, then send a new task."), bot_key)
+                continue
             if session and session.cli == "dsh" and not session.external_id:
                 self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."), bot_key)
                 continue
@@ -2431,7 +2446,7 @@ class GatewayApp:
                 return
         session = self.sessions.get(session_id)
         if session:
-            if kind == "native_session" and session.cli == "dsh":
+            if kind == "native_session" and session.cli in {"agy", "dsh"}:
                 with self._state_lock:
                     view = self._turns.get((session_id, turn_id))
                     if view and view.status == "running" and not session.archived:
@@ -3271,7 +3286,100 @@ class GatewayApp:
     # queue and no last_completed_message, and switching sessions must not copy its result.
     # They reuse the stable pieces: artifact validation, send buttons and in-place edits.
 
+    def _prune_command_results(self, now: float) -> None:
+        for token, view in list(self._command_result_views.items()):
+            if now - view.created_at >= RESULT_VIEW_TTL:
+                self._command_result_views.pop(token, None)
+
+    def _command_result_view(self, run: DirectCommandRun) -> CommandResultView:
+        assert run.results is not None
+        now = time.monotonic()
+        with self._state_lock:
+            self._prune_command_results(now)
+            view = self._command_result_views.get(run.turn_id)
+            if view is None:
+                while len(self._command_result_views) >= MAX_RESULT_VIEWS:
+                    self._command_result_views.pop(next(iter(self._command_result_views)))
+                view = CommandResultView(
+                    results=run.results, command=run.command.command, chat_id=run.chat_id,
+                    user_id=run.user_id, bot_key=run.bot_key, message_id=run.message_id,
+                    rich_mode=run.rich_mode, created_at=now, category=run.results.initial_index,
+                )
+                self._command_result_views[run.turn_id] = view
+            view.message_id, view.rich_mode = run.message_id, run.rich_mode
+            return view
+
+    def _handle_result_callback(
+        self, query_id: str, target: str, user_id: int, chat_id: int, message_id: object
+    ) -> None:
+        match = re.fullmatch(r"([a-f0-9]{32}):([0-9]{1,2}):([0-9]{1,4})", target)
+        notice = ""
+        request = None
+        with self._state_lock:
+            self._prune_command_results(time.monotonic())
+            view = self._command_result_views.get(match[1]) if match else None
+            if view is None:
+                notice = tr("These results expired. Run the search command again.")
+            elif (view.user_id != user_id or view.chat_id != chat_id
+                  or view.bot_key != self._active_bot_key() or view.message_id != message_id):
+                notice = tr("Only the person who started this command can use these buttons.")
+            else:
+                category, page = int(match[2]), int(match[3])
+                try:
+                    view.results.render(match[1], category, page)
+                except ValueError:
+                    notice = tr("Unknown action")
+                else:
+                    if view.pending or (view.category, view.page) != (category, page):
+                        view.revision += 1
+                        view.pending = True
+                        request = (match[1], view, category, page, view.revision)
+        try:
+            self.telegram.answer_callback_query(query_id, notice)
+        except TelegramError:
+            pass
+        if request is not None:
+            self._run_in_background("command-results", self._edit_command_result_page, *request)
+
+    def _edit_command_result_page(
+        self, token: str, view: CommandResultView, category: int, page: int, revision: int
+    ) -> None:
+        client = self._telegram(view.bot_key)
+        with self._publish_lock:
+            with self._state_lock:
+                if view.revision != revision:
+                    return
+            text, markup = view.results.render(token, category, page)
+            text = f"/{view.command}\n\n" + harden_rich_markdown(text)
+            rich = view.rich_mode
+            try:
+                if rich:
+                    try:
+                        client.edit_rich_markdown(view.chat_id, view.message_id, self._one_card_text(text, True),
+                                                  reply_markup=markup, allow_split=False)
+                    except TelegramError as error:
+                        if error.retry_after is not None or not error.fallback_allowed:
+                            raise
+                        rich = False
+                if not rich:
+                    client.edit_markdown(view.chat_id, view.message_id, self._one_card_text(text, False),
+                                         reply_markup=markup, allow_split=False)
+            except TelegramError:
+                with self._state_lock:
+                    if view.revision == revision:
+                        view.pending = False
+                LOGGER.warning("could not update command result page for /%s", view.command)
+                return
+            with self._state_lock:
+                view.rich_mode = rich
+                if view.revision == revision:
+                    view.category, view.page, view.pending = category, page, False
+
     def _render_direct_command(self, run: DirectCommandRun, now: float) -> tuple[str, str]:
+        if run.status == "completed" and run.results is not None:
+            view = self._command_result_view(run)
+            text, _markup = view.results.render(run.turn_id, view.category, view.page)
+            return f"/{view.command}\n\n" + harden_rich_markdown(text), ""
         elapsed = max(0, int(now - run.started_at))
         label = tr({
             "running": N_("Running"),
@@ -3310,6 +3418,9 @@ class GatewayApp:
         return "\n\n".join(sections), output
 
     def _direct_artifact_markup(self, run: DirectCommandRun) -> dict[str, Any] | None:
+        if run.status == "completed" and run.results is not None:
+            view = self._command_result_view(run)
+            return view.results.render(run.turn_id, view.category, view.page)[1]
         return self._artifact_buttons(
             run.chat_id,
             run.turn_id,
@@ -3319,7 +3430,7 @@ class GatewayApp:
         )
 
     def _auto_send_direct_artifacts(self, run: DirectCommandRun, markup: dict[str, Any] | None) -> None:
-        if markup is None:
+        if markup is None or run.results is not None:
             return
         self._auto_send_paths(
             run.chat_id,
@@ -3333,6 +3444,8 @@ class GatewayApp:
     ) -> bool:
         """Send a new card or edit the old one in place; return whether Telegram was written."""
         now = time.monotonic()
+        if run.status == "completed" and run.results is not None:
+            markup = self._direct_artifact_markup(run)
         rendered, _output = self._render_direct_command(run, now)
         rendered = self._one_card_text(rendered, run.rich_mode)
         # Telegram I/O runs under the publish lock only; the state lock is shared
@@ -3418,6 +3531,9 @@ class GatewayApp:
             extra_message_ids=run.message_ids[1:],
             allow_split=False,
         )
+        with self._state_lock:
+            if view := self._command_result_views.get(run.turn_id):
+                view.rich_mode = rich
         return [item for item in ids if isinstance(item, int) and item > 0]
 
     def _apply_direct_ids(self, run: DirectCommandRun, ids: list[int]) -> None:
@@ -3426,6 +3542,9 @@ class GatewayApp:
             return
         run.message_ids = published
         run.message_id = published[0]
+        with self._state_lock:
+            if view := self._command_result_views.get(run.turn_id):
+                view.message_id, view.rich_mode = run.message_id, run.rich_mode
         for message_id in published:
             self.sessions.bind_command_message(run.chat_id, message_id, run.turn_id, run.bot_key)
 

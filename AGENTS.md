@@ -106,7 +106,7 @@ Features that are out of scope without a new, concrete requirement include:
 
 - a model-provider abstraction owned by the gateway;
 - a plugin marketplace or general plugin runtime, including extension hot reload, extension-owned
-  persistent state, inter-extension communication, and extension-defined Telegram UI beyond text;
+  persistent state, inter-extension communication, and arbitrary extension-defined Telegram UI;
 - a gateway-owned agent, memory, skill, or tool platform;
 - multi-agent orchestration, workboards, workflow engines, or cloud-worker fleets;
 - a web control plane, telemetry platform, or distributed node system;
@@ -136,9 +136,17 @@ sections reject. The justification required by Decision Rules:
    local scripts, with no second platform to stand up.
 
 The extension contract is intentionally narrow, and these stay out of scope: plugin hot reload,
-a plugin marketplace, inter-plugin communication, plugin-owned persistent state, plugin-defined
-Telegram UI beyond text plus the existing artifact buttons, and any AI orchestration driven by a
-plugin.
+a plugin marketplace, inter-plugin communication, plugin-owned persistent state, arbitrary
+plugin-defined Telegram UI, and any AI orchestration driven by a plugin.
+
+The user-requested PanSou category and paging controls are a narrow exception to the original
+text-only result contract. An opt-in `result_view: paged` command may emit one bounded
+`@@RESULTS` list. The gateway owns the buttons, callback validation and ephemeral cache;
+extensions provide data, never callback code or arbitrary keyboard definitions. Limit each
+list to 1,000 items and 1 MiB, keep at most 32 views for one hour, and bind every callback to
+the original user, chat, bot and message. A restart expires these views. Paging must edit the
+same card without another command process, search request or AI call. This does not authorize
+extension-owned persistence or a general UI/plugin platform.
 
 The bundled `extensions/bilibili` proves the contract end to end. Its constraints are
 documented there and must not be re-derived: `api.bilibili.com` rejects browser-like user

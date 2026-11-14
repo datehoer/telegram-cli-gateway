@@ -30,6 +30,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .config import Config
+from .command_results import CommandResults, RESULTS_PREFIX
 from .i18n import LANGUAGES, current_language, tr
 
 SCHEMA_VERSION = 1
@@ -113,6 +114,7 @@ class DirectCommand:
     max_output_bytes: int
     # Optional display text per language from the manifest's "i18n" object.
     translations: dict[str, dict[str, str]] = field(default_factory=dict, hash=False, compare=False)
+    result_view: str = ""
 
     @property
     def directory(self) -> Path:
@@ -224,6 +226,10 @@ def parse_manifest(manifest_path: Path, config: Config) -> DirectCommand:
             key: value for key in ("name", "usage", "description") if (value := _optional_str(fields, key))
         }
 
+    result_view = _optional_str(payload, "result_view")
+    if result_view not in {"", "paged"}:
+        raise CommandManifestError("result_view must be empty or paged")
+
     return DirectCommand(
         id=command_id,
         name=_optional_str(payload, "name") or command_id,
@@ -242,6 +248,7 @@ def parse_manifest(manifest_path: Path, config: Config) -> DirectCommand:
             1, MAX_OUTPUT_BYTES_LIMIT,
         ),
         translations=translations,
+        result_view=result_view,
     )
 
 
@@ -314,6 +321,8 @@ class DirectCommandRun:
     # tokens keeps the sessions artifact table (500 entries) from filling up.
     artifact_tokens: dict[str, str] = field(default_factory=dict)
     process: subprocess.Popen[str] | None = None
+    results: CommandResults | None = None
+    result_error: bool = False
 
     @property
     def label(self) -> str:
@@ -438,6 +447,7 @@ class DirectCommandRunner:
                 "TG_WORKDIR": str(command.cwd),
                 "TG_MANIFEST_DIR": str(command.directory),
                 "TG_LANGUAGE": current_language(),
+                "TG_RESULT_VIEW": command.result_view,
             }
         )
         process = subprocess.Popen(
@@ -492,6 +502,19 @@ class DirectCommandRunner:
                                 run.progress = text
                                 run.dirty = True
                         continue
+                    if run.command.result_view == "paged" and line.startswith(RESULTS_PREFIX):
+                        try:
+                            results = CommandResults.from_json(line[len(RESULTS_PREFIX):])
+                            with self._lock:
+                                if run.results is not None:
+                                    raise ValueError("duplicate result payload")
+                                run.results = results
+                                run.dirty = True
+                        except (ValueError, TypeError, UnicodeError):
+                            with self._lock:
+                                run.result_error = True
+                                run.error_lines.append(tr("The command returned an invalid result list.") + "\n")
+                        continue
                     with self._lock:
                         run.output_lines.append(line + "\n")
                         run.dirty = True
@@ -506,11 +529,11 @@ class DirectCommandRunner:
         with self._lock:
             self._cancel_timer(run.turn_id)
             if run.status == "running":
-                if returncode == 0:
+                if returncode == 0 and not run.result_error:
                     run.status = "completed"
                 else:
                     run.status = "failed"
-                    if not run.timed_out:
+                    if not run.timed_out and returncode != 0:
                         detail = run.error_text()
                         run.error_lines.append(
                             tr("Command exit code {code}", code=returncode) + (f"\n{detail}" if detail else "")

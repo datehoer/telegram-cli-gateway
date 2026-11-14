@@ -149,7 +149,7 @@ class SessionManager:
 
     def is_alive(self, session: CliSession) -> bool:
         return (
-            session.cli == "dsh" and session.backend == "headless-json"
+            session.cli in {"agy", "dsh"} and session.backend == "headless-json"
         ) or bool(session.external_id)
 
     @staticmethod
@@ -203,7 +203,7 @@ class SessionManager:
             cwd,
             chat_id,
             backend="headless-json",
-            external_id=None if cli == "dsh" else str(uuid.uuid4()),
+            external_id=None if cli in {"agy", "dsh"} else str(uuid.uuid4()),
             bot_key=bot_key,
         )
 
@@ -224,7 +224,7 @@ class SessionManager:
             session = self._session_from_state(session_id)
             if not session:
                 raise SessionError(f"session not found: {session_id}")
-            session.external_id = None if session.cli == "dsh" else str(uuid.uuid4())
+            session.external_id = None if session.cli in {"agy", "dsh"} else str(uuid.uuid4())
             session.turn_count = 0
             session.usage = None
             self._state["sessions"][session_id] = asdict(session)

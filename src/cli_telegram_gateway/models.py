@@ -30,6 +30,7 @@ EFFORTS: dict[str, tuple[str, ...]] = {
     "codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
     "grok": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "agy": ("low", "medium", "high", "xhigh", "max"),
 }
 
 _MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -61,6 +62,14 @@ def list_models(cli: str, command: tuple[str, ...]) -> list[str]:
         return _list_grok_models(command)
     if cli == "pi":
         return _list_pi_models(command)
+    if cli == "agy":
+        output = _run_listing((*command, "models"))
+        return list(dict.fromkeys(
+            tokens[0] for line in output.splitlines()
+            if len(tokens := line.split()) >= 2 and _MODEL_TOKEN_RE.fullmatch(tokens[0])
+            and any(char in tokens[0] for char in "-/.")
+            and tokens[0].lower() not in {"model", "available", "default"}
+        ))
     if cli == "dsh":
         # DSH headless reads the native profile/session selection and exposes no
         # per-invocation model switch. The gateway must not pretend otherwise.
@@ -87,7 +96,7 @@ def _run_listing(command: tuple[str, ...], timeout: float = 20.0) -> str:
         LOGGER.warning("model listing failed for %s: %s", command[0], exc)
         return ""
     if result.stderr:
-        LOGGER.debug("%s model listing stderr: %s", command[0], result.stderr.strip()[:400])
+        LOGGER.debug("%s model listing wrote %d stderr characters", command[0], len(result.stderr))
     if result.returncode == 0 and result.stdout.strip():
         with _listing_lock:
             _listing_cache[command] = (time.monotonic(), result.stdout)

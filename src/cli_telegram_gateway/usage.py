@@ -77,6 +77,17 @@ def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
             )
             result["context_basis"] = "request_input"
         return result
+    if cli == "agy":
+        result = value.get("result")
+        if value.get("event") != "result" or not isinstance(result, dict):
+            return {}
+        usage = result.get("usage")
+        if not isinstance(usage, dict):
+            return {}
+        # Report native counters only; total usage is not current context occupancy.
+        return {key: count for key in (
+            "input_tokens", "output_tokens", "cache_read_tokens", "total_tokens",
+        ) if (count := token_count(usage.get(key))) is not None}
     kind = value.get("type")
     result: dict[str, Any] = {}
     if cli == "pi":

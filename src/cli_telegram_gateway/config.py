@@ -220,7 +220,7 @@ class Config:
             raise ConfigError("DEFAULT_WORKDIR must be inside ALLOWED_WORKDIRS")
 
         commands: dict[str, tuple[str, ...]] = {}
-        known_clis = ("claude", "codex", "grok", "pi", "dsh")
+        known_clis = ("claude", "codex", "grok", "pi", "dsh", "agy")
         for cli_name in known_clis:
             raw_command = values.get(f"CLI_{cli_name.upper()}", cli_name)
             try:

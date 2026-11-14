@@ -11,3 +11,4 @@ docker/experiments/secrets/
 
 # Locally installed commands are discovered without being versioned.
 /extensions/article/
+/extensions/pansou/config.json
