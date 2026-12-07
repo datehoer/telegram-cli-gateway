@@ -861,7 +861,8 @@ def quality_cap(account: Account) -> str:
 
 
 def cookie_path(manifest_dir: Path) -> Path:
-    return manifest_dir / "cookie.json"
+    configured = os.environ.get("TG_BILIBILI_COOKIE_FILE")
+    return Path(configured) if configured else manifest_dir / "cookie.json"
 
 
 def load_cookies(path: Path) -> Cookies:

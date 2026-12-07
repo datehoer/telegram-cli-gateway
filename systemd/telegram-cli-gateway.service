@@ -5,8 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/srv/projects/telegram-cli-gateway
-ExecStart=/srv/projects/telegram-cli-gateway/scripts/run.sh
+WorkingDirectory=/srv/live/telegram-gateway
+Environment="PATH=/srv/live/telegram-gateway/.venv/bin:%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
+Environment=TG_BILIBILI_COOKIE_FILE=/var/lib/telegram-gateway-live/bilibili-cookie.json
+ExecStart=/srv/live/telegram-gateway/.venv/bin/telegram-cli-gateway
 Restart=on-failure
 RestartSec=5
 UMask=0077
