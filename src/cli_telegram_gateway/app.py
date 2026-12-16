@@ -39,6 +39,7 @@ from .formatting import harden_rich_markdown, split_markdown, split_rich_markdow
 from .headless_backend import HeadlessBackend, HeadlessBackendError
 from .i18n import N_, join_items, set_language, tr
 from .models import clear_listing_cache, list_efforts, list_models
+from .questions import QuestionCard, async_cards
 from .sessions import CliSession, SessionError, SessionManager
 from .telegram import TelegramClient, TelegramError
 from .usage import codex_usage, context_lines, quota_lines, usage_lines
@@ -184,6 +185,9 @@ class TurnView:
     started_at: float = field(default_factory=time.monotonic)
     parts: list[str] = field(default_factory=list)
     assistant_messages: dict[str, AssistantMessage] = field(default_factory=dict)
+    user_id: int = 0
+    questions: list[QuestionCard] = field(default_factory=list)
+    async_items: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     progress_offset: int = 0
     progress_page: int = 1
     progress_closed: bool = False
@@ -221,6 +225,7 @@ class PendingInput:
     text: str
     attachments: tuple[Attachment, ...] = ()
     bot_key: str = "default"
+    user_id: int = 0
 
 
 def _command_help_section(commands: tuple[DirectCommand, ...]) -> str:
@@ -324,12 +329,16 @@ class GatewayApp:
         return int(getattr(self._bot_local, "user_id", 0) or 0)
 
     @contextmanager
-    def _bot_scope(self, bot_key: str):
+    def _bot_scope(self, bot_key: str, user_id: int | None = None):
+        previous_user = self._active_user_id()
+        if user_id is not None:
+            self._bot_local.user_id = user_id
         previous = getattr(self._bot_local, "bot_key", None)
         self._bot_local.bot_key = bot_key
         try:
             yield
         finally:
+            self._bot_local.user_id = previous_user
             if previous is None:
                 self._bot_local.__dict__.pop("bot_key", None)
             else:
@@ -351,9 +360,10 @@ class GatewayApp:
         hold up /interrupt and every other chat. The worker keeps the Bot scope.
         """
         bot_key = self._active_bot_key()
+        user_id = self._active_user_id()
 
         def run() -> None:
-            with self._bot_scope(bot_key):
+            with self._bot_scope(bot_key, user_id):
                 try:
                     target(*args)
                 except Exception:
@@ -1355,6 +1365,9 @@ class GatewayApp:
                 pass
             return
         action, target = data.split(":", 1)
+        if action == "ask":
+            self._handle_question_callback(query_id, target, user_id, chat_id, message_id)
+            return
         if action == "results":
             self._handle_result_callback(query_id, target, user_id, chat_id, message_id)
             return
@@ -1979,6 +1992,172 @@ class GatewayApp:
             "Check the current task output."
         ), bot_key)
 
+    def _question_active(self, view: TurnView) -> bool:
+        session = view.session
+        return bool(
+            view.status == "running" and session.external_id
+            and self._codex_active_turns.get(session.external_id) == view.turn_id
+            and self._turns.get((session.session_id, view.turn_id)) is view
+            and session.session_id not in self._interrupted_sessions
+            and not self.stop_event.is_set()
+        )
+
+    def _handle_question_callback(
+        self, query_id: str, target: str, user_id: int, chat_id: int, message_id: object
+    ) -> None:
+        match = re.fullmatch(r"([a-f0-9]{32}):([0-9]{1,2})", target)
+        notice = tr("This question is no longer active.")
+        request = None
+        with self._state_lock:
+            if match:
+                index = int(match[2])
+                for view in self._turns.values():
+                    if (view.bot_key != self._active_bot_key() or view.session.chat_id != chat_id
+                            or user_id != view.user_id or not self._question_active(view)):
+                        continue
+                    for card in view.questions:
+                        if (card.token == match[1] and card.message_id == message_id and message_id
+                                and card.state == "open" and index < len(card.options)):
+                            card.state = "sending"
+                            request = (view, card, card.options[index])
+                            notice = tr("Sending your reply…")
+                            break
+        if request:
+            self._run_in_background("question-answer", self._answer_question, *request)
+        try:
+            self.telegram.answer_callback_query(query_id, notice)
+        except TelegramError:
+            pass
+
+    def _question_text(self, chat_id: int, user_id: int, text: str, replied_id: int | None) -> bool:
+        bot = self._active_bot_key()
+        current = self._current_session(chat_id, bot) if replied_id is None else None
+        request = None
+        with self._state_lock:
+            candidates = []
+            for view in self._turns.values():
+                if view.bot_key != bot or view.session.chat_id != chat_id:
+                    continue
+                for card in view.questions:
+                    if not card.message_id or card.state == "notice":
+                        continue
+                    if replied_id is not None:
+                        if card.message_id != replied_id:
+                            continue
+                    elif not current or current.session_id != view.session.session_id or chat_id < 0:
+                        continue
+                    if view.user_id != user_id or not self._question_active(view) or card.state != "open":
+                        if card.state == "sending" and (card.message_id == replied_id or card.choice(text)):
+                            return True
+                        continue
+                    candidates.append((view, card))
+            if len(candidates) == 1:
+                view, card = candidates[0]
+                answer = card.choice(text)
+                # A separate, unrelated follow-up is still a normal steer.
+                if answer is None and card.options and replied_id is None:
+                    return False
+                card.state = "sending"
+                card.reply_boundary = len(self._turn_progress(view))
+                request = (view, card, answer or text)
+        if not request:
+            return False
+        self._run_in_background("question-answer", self._answer_question, *request)
+        return True
+
+    def _answer_question(self, view: TurnView, card: QuestionCard, answer: str) -> None:
+        with self._state_lock:
+            if not self._question_active(view):
+                card.state = "closed"
+                return
+            thread_id = view.session.external_id
+            turn_id = view.turn_id
+        assert thread_id
+        reply = f"Answer to question #{card.number}: {answer}" if card.number else answer
+        try:
+            confirmed = self.codex.steer_turn(thread_id, turn_id, reply)
+            state = "answered" if confirmed == turn_id else "unconfirmed"
+        except CodexBackendError as exc:
+            # An answer belongs only to this turn. Never queue or repeat it.
+            state = "unconfirmed" if exc.ambiguous else "failed"
+        with self._state_lock:
+            card.state = state
+            if state == "answered":
+                card.answer = answer
+            card.retry_at = 0
+        # The turn can finish while turn/steer is in flight. The card must
+        # still acknowledge the outcome even if the final view is gone.
+        with self._publish_lock:
+            self._sync_question_cards(view, time.monotonic())
+
+    def _sync_question_cards(self, view: TurnView, now: float) -> None:
+        """Called by the publisher, never on the app-server reader thread."""
+        with self._state_lock:
+            cards = list(view.questions)
+        for card in cards:
+            with self._state_lock:
+                state = card.state
+                if state == "sending":
+                    continue
+                if state == "open":
+                    if not self._question_active(view):
+                        state = card.state = "closed"
+                        card.retry_at = 0
+                    elif card.message_id and now - card.sent_at >= 30:
+                        # There is no default or consent flag on an async question.
+                        # Codex chooses its fallback. No timer sends a user message.
+                        state = "continuing"
+                if state == card.published_state or now < card.retry_at:
+                    continue
+                if not card.message_id and (state == "closed" or not self._is_view_current(view)):
+                    continue
+                revision = view.revision
+                text, markup = card.render(state)
+            client = self._telegram(view.bot_key)
+            chat_id = view.session.chat_id
+            try:
+                if not card.message_id:
+                    if not view.progress_closed and self._turn_has_phases(view):
+                        progress, sealable = self._turn_progress_boundary(view)
+                        self._seal_progress(view, progress[:min(card.boundary, sealable)])
+                    message_id = client.send_message(chat_id, text, markup or None)
+                    if not message_id:
+                        raise TelegramError("missing async message ID")
+                    with self._state_lock:
+                        card.message_id = message_id
+                        card.sent_at = time.monotonic()
+                        if view.message_id and not view.progress_closed:
+                            self._abandon_view_cards(view)
+                        # Keep the question at the bottom until new output arrives.
+                        if (view.revision == revision and view.status == "running"
+                                and len(self._turn_progress(view)) == card.boundary and not self._turn_answer(view)):
+                            view.published = True
+                            view.dirty = False
+                    if state == "notice":
+                        self.sessions.bind_message(chat_id, message_id, view.session.session_id, view.bot_key)
+                    else:
+                        self.sessions.bind_question_message(chat_id, message_id, view.bot_key)
+                else:
+                    if (state == "answered" and card.reply_boundary is not None and view.live
+                            and not view.progress_closed and self._turn_has_phases(view)):
+                        # A typed reply moves the bottom of the chat. Preserve
+                        # the prior log and start the next update below it.
+                        progress, sealable = self._turn_progress_boundary(view)
+                        self._seal_progress(view, progress[:min(card.reply_boundary, sealable)])
+                        with self._state_lock:
+                            if view.message_id:
+                                self._abandon_view_cards(view)
+                            if view.status == "running" and view.revision == revision and not self._turn_answer(view):
+                                view.published = True
+                                view.dirty = len(progress) > card.reply_boundary
+                        card.reply_boundary = None
+                    client.edit_message(chat_id, card.message_id, text, reply_markup=markup)
+                card.published_state = state
+            except TelegramError as exc:
+                # A card edit must never resend input or hold up the final answer.
+                card.retry_at = now + max(2, exc.retry_after or 5)
+                LOGGER.warning("could not publish Codex question for %s", view.session.session_id)
+
     def _record_steer(
         self, chat_id: int, session: CliSession, turn_id: str, steer_boundary: int, bot_key: str
     ) -> None:
@@ -2072,7 +2251,7 @@ class GatewayApp:
                     self._codex_active_turns.pop(session.external_id, None)
         if pending:
             try:
-                with self._bot_scope(pending.bot_key):
+                with self._bot_scope(pending.bot_key, pending.user_id):
                     self._start_session_turn(
                         pending.chat_id, session, pending.text, pending.attachments
                     )
@@ -2098,6 +2277,7 @@ class GatewayApp:
                         text,
                         attachments,
                         bot_key=bot_key or self._active_bot_key(),
+                        user_id=self._active_user_id(),
                     )
                     position = self._enqueue(session, pending)
                     if position is None:
@@ -2274,6 +2454,7 @@ class GatewayApp:
                 session=session,
                 turn_id=turn_id,
                 bot_key=bot_key or self._active_bot_key(),
+                user_id=self._active_user_id() or max(0, session.chat_id),
             )
             self._assign_turn_labels(view, session, model_label, effort_label)
             self._turns[key] = view
@@ -2317,6 +2498,28 @@ class GatewayApp:
                 item_id = data.get("id")
                 if not isinstance(item_id, str):
                     return False
+                if session.backend == "codex-app-server" and (
+                    data.get("delivery") == "async" or data.get("questions") or item_id in view.async_items
+                ):
+                    # Codex labels these final_answer too. They must not seal
+                    # progress, become artifacts or enter the final response.
+                    view.assistant_messages.pop(item_id, None)
+                    pending = view.async_items.setdefault(item_id, {})
+                    if pending is None:
+                        return False
+                    if data.get("questions"):
+                        pending["questions"] = data["questions"]
+                    if kind == "message_delta":
+                        pending["text"] = pending.get("text", "") + (data.get("delta") or "")
+                    elif data.get("text"):
+                        pending["text"] = data["text"]
+                    if kind == "message_completed":
+                        view.async_items[item_id] = None
+                        view.questions.extend(async_cards(
+                            pending.get("questions"), pending.get("text", ""), len(self._turn_progress(view))
+                        ))
+                        view.revision += 1
+                    return True
                 message = view.assistant_messages.setdefault(item_id, AssistantMessage())
                 phase = data.get("phase")
                 if isinstance(phase, str) and phase in {"commentary", "final_answer"}:
@@ -3629,6 +3832,9 @@ class GatewayApp:
             with self._state_lock:
                 views = list(self._turns.values())
             for view in views:
+                if view.questions:
+                    with self._publish_lock:
+                        self._sync_question_cards(view, now)
                 action: str | None = None
                 published_status: str | None = None
                 rendered: str | None = None
@@ -4082,10 +4288,19 @@ class GatewayApp:
         if chat_type != "private" and not self.config.allow_groups:
             LOGGER.info("ignored message from non-private chat %s", chat_id)
             return
+        self._bot_local.user_id = user_id
         routed_session: CliSession | None = None
         replied = message.get("reply_to_message")
         replied_id = replied.get("message_id") if isinstance(replied, dict) else None
+        text = message.get("text")
+        if isinstance(text, str) and text.strip() and not text.strip().startswith("/"):
+            if self._question_text(chat_id, user_id, text.strip(), replied_id):
+                return
         if isinstance(replied_id, int):
+            # Late replies to closed cards must never start a new task, even after restart.
+            if self.sessions.is_question_message(chat_id, replied_id, self._active_bot_key()):
+                self._send(chat_id, tr("This question is no longer active."))
+                return
             # A reply to a direct command card must not send text into the current CLI session.
             if self.sessions.command_route_for_message(
                 chat_id, replied_id, self._active_bot_key()
@@ -4107,7 +4322,6 @@ class GatewayApp:
             if text.startswith("/"):
                 head, separator, raw_args = text.partition(" ")
                 command = head[1:].split("@", 1)[0].lower()
-                self._bot_local.user_id = user_id if isinstance(user_id, int) else 0
                 self._handle_command(chat_id, command, raw_args if separator else "")
             else:
                 if routed_session:

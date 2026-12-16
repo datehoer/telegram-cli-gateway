@@ -36,6 +36,8 @@ class LongTaskStreamingTests(unittest.TestCase):
         self.calls.append((method, payload.copy()))
         if self.should_fail is not None and self.should_fail(method, payload):
             raise TelegramError("rate limited", retry_after=2)
+        if method == "answerCallbackQuery":
+            return {}
         if method.startswith("send"):
             self.next_id += 1
             message_id = self.next_id
@@ -72,12 +74,257 @@ class LongTaskStreamingTests(unittest.TestCase):
         class StopAfter:
             calls = 0
 
+            def is_set(self) -> bool:
+                return False
+
             def wait(self, _timeout: float) -> bool:
                 self.calls += 1
                 return self.calls > count
 
         self.app.stop_event = StopAfter()  # type: ignore[assignment]
         self.app._status_loop()
+
+    def question(self, item_id="ask1", options=("One drawing", "Skip"), title="Pay for a test?"):
+        item = {"type": "agentMessage", "id": item_id, "phase": "final_answer", "delivery": "async",
+                "questions": [{"title": title, "options": list(options)}],
+                "text": "\n".join((title, *options))}
+        self.event("item/completed", item=item)
+        self.loop()
+        return self.view.questions[-1]
+
+    def tap(self, card, index=0, user_id=1, chat_id=1, message_id=None, bot="default"):
+        self.app._dispatch_update(bot, {"callback_query": {
+            "id": "query", "from": {"id": user_id}, "data": f"ask:{card.token}:{index}",
+            "message": {"chat": {"type": "private", "id": chat_id},
+                        "message_id": message_id or card.message_id},
+        }})
+
+    def test_async_question_is_separate_and_progress_continues_until_real_final(self):
+        self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        self.message("before", "Before the question")
+        self.publish()
+        before_id = self.view.message_id
+        card = self.question()
+        self.assertNotEqual(before_id, card.message_id)
+        self.assertIn("Before the question", self.messages[before_id])
+        self.assertFalse(self.view.progress_closed)
+        self.assertEqual("", self.app._turn_answer(self.view))
+        question = next(p for m, p in self.calls if m == "sendMessage" and "reply_markup" in p)
+        keys = question["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(keys), 2)
+        self.assertIn("One drawing", keys[0][0]["text"])
+        self.assertLessEqual(len(keys[0][0]["callback_data"].encode()), 64)
+        self.assertNotIn("One drawing", question["text"])
+        self.tap(card)
+        self.tap(card, 1)
+        self.app.codex.steer_turn.assert_called_once_with("thread-stream", "turn-stream", "One drawing")
+        self.assertIn("Reply received", self.messages[card.message_id])
+        self.assertIn("One drawing", self.messages[card.message_id])
+        self.assertFalse(self.view.steer_notices)
+        self.assertTrue(any(m == "editMessageText" and p["message_id"] == card.message_id and
+                            p["reply_markup"] == {"inline_keyboard": []} for m,p in self.calls))
+        self.message("after", "Generating a drawing")
+        self.publish()
+        self.assertGreater(self.view.message_id, card.message_id)
+        self.assertIn("Generating a drawing", self.messages[self.view.message_id])
+        self.message("answer", "Drawing delivered", "final_answer")
+        self.complete()
+        self.loop()
+        final = self.messages[self.view.message_id]
+        self.assertIn("Drawing delivered", final)
+        self.assertNotIn("Pay for", final)
+        self.assertNotIn("One drawing", final)
+        self.assertEqual(self.app._turn_answer(self.view), "Drawing delivered")
+
+    def test_async_no_reply_never_submits_even_first_or_recommended_option(self):
+        self.app.codex.steer_turn = mock.Mock()
+        card = self.question(options=("Pay (Recommended)", "Skip"))
+        card.sent_at -= 31
+        self.loop(3)
+        self.assertIn("Still working", self.messages[card.message_id])
+        self.assertEqual(card.state, "open")
+        self.message("c", "More progress")
+        self.publish()
+        self.assertIn("More progress", self.messages[self.view.message_id])
+        self.message("answer", "Skipped", "final_answer")
+        self.complete()
+        self.loop()
+        self.tap(card)
+        self.app.codex.steer_turn.assert_not_called()
+        self.assertIn("closed", self.messages[card.message_id])
+        self.assertEqual(self.app._turn_answer(self.view), "Skipped")
+
+    def test_async_text_exact_number_and_explicit_other(self):
+        send = self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        first = self.question()
+        self.app.handle_update(test_app.text_update(1, 2, "Skip"))
+        send.assert_called_with("thread-stream", "turn-stream", "Skip")
+        self.assertEqual(first.state, "answered")
+        second = self.question("b")
+        self.app.handle_update(test_app.text_update(2, 3, "1"))
+        self.assertTrue(send.call_args.args[2].endswith("One drawing"))
+        self.assertEqual(second.state, "answered")
+        third = self.question("c")
+        self.app.handle_update(test_app.text_update(3, 4, "A different plan", reply_to_message={
+            "message_id": third.message_id}))
+        self.assertTrue(send.call_args.args[2].endswith("A different plan"))
+        self.assertEqual(third.state, "answered")
+        self.assertEqual(send.call_count, 3)
+
+    def test_async_started_deltas_and_duplicate_completion_are_published_once(self):
+        item = {"type": "agentMessage", "id": "async", "phase": "final_answer", "delivery": "async",
+                "questions": [{"title": "What color?"}], "text": ""}
+        self.event("item/started", item=item)
+        self.event("item/agentMessage/delta", itemId="async", delta="What color?")
+        self.publish()
+        self.assertFalse(self.view.progress_closed)
+        self.assertNotIn("What color?", self.messages[self.view.message_id])
+        done = {"type": "agentMessage", "id": "async", "phase": "final_answer", "text": "What color?"}
+        self.event("item/completed", item=done)
+        self.event("item/completed", item=done)
+        self.loop(2)
+        self.assertEqual(len(self.view.questions), 1)
+        card = self.view.questions[0]
+        self.assertEqual(card.state, "open")
+        self.assertTrue(card.message_id)
+        self.assertEqual(sum("What color?" in m for m in self.messages.values()), 1)
+        self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        self.app.handle_update(test_app.text_update(1, 2, "Green"))
+        self.app.codex.steer_turn.assert_called_once_with("thread-stream", "turn-stream", "Green")
+
+    def test_async_notice_never_becomes_the_answer(self):
+        self.event("item/completed", item={"type":"agentMessage","id":"note","phase":"final_answer",
+                                         "delivery":"async","text":"Partial update","questions":None})
+        self.loop()
+        self.assertTrue(any("Partial update" in m for m in self.messages.values()))
+        self.assertFalse(self.view.progress_closed)
+        self.message("f", "Finished", "final_answer")
+        self.assertEqual(self.app._turn_answer(self.view), "Finished")
+
+    def test_async_rejects_wrong_route_stale_and_invalid_choice(self):
+        send = self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        card = self.question()
+        self.app._telegrams["second"] = self.app.telegram
+        self.tap(card, bot="second")
+        self.tap(card, chat_id=8)
+        self.tap(card, user_id=2)
+        self.tap(card, message_id=123456)
+        self.tap(card, index=9)
+        self.view.user_id = 4
+        self.tap(card)
+        self.view.user_id = 1
+        self.app._codex_active_turns["thread-stream"] = "successor"
+        self.tap(card)
+        send.assert_not_called()
+        self.assertFalse(self.app._queues)
+
+    def test_async_failure_is_never_replayed_as_a_new_turn(self):
+        from cli_telegram_gateway.codex_backend import CodexBackendError
+        for ambiguous in (True, False):
+            card = self.question(str(ambiguous))
+            send = self.app.codex.steer_turn = mock.Mock(side_effect=CodexBackendError("failed", ambiguous=ambiguous))
+            self.tap(card)
+            self.tap(card)
+            self.loop(2)
+            self.assertEqual(card.state, "unconfirmed" if ambiguous else "failed")
+            self.assertEqual(send.call_count, 1)
+            self.assertNotIn("Reply received", self.messages[card.message_id])
+            self.assertFalse(self.app._queues)
+
+    def test_async_retry_only_repeats_the_card_edit(self):
+        send = self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        card = self.question()
+        self.should_fail = lambda method, payload: method == "editMessageText"
+        self.tap(card)
+        self.assertGreater(card.retry_at, 0)
+        self.should_fail = None
+        card.retry_at = 0
+        self.loop()
+        self.assertIn("Reply received", self.messages[card.message_id])
+        send.assert_called_once()
+
+    def test_async_multiple_questions_route_only_the_chosen_card(self):
+        send = self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        self.event("item/completed", item={
+            "type": "agentMessage", "id": "batch", "phase": "final_answer", "delivery": "async",
+            "questions": [{"title": "Format?", "options": ["PNG", "JPEG"]}, {"title": "Caption?"}],
+            "text": "Format? Caption?",
+        })
+        self.loop()
+        first, second = self.view.questions
+        self.app.handle_update(test_app.text_update(
+            3, 4, "Hello", reply_to_message={"message_id": second.message_id},
+        ))
+        send.assert_called_once_with("thread-stream", "turn-stream", "Answer to question #2: Hello")
+        self.assertEqual(first.state, "open")
+        self.tap(first, 1)
+        send.assert_called_with("thread-stream", "turn-stream", "Answer to question #1: JPEG")
+
+    def test_async_closed_card_reply_is_inert_after_restart(self):
+        card = self.question()
+        self.complete("interrupted")
+        self.loop()
+        self.assertEqual(card.state, "closed")
+        self.assertNotIn(card.title, self.app.sessions.state_path.read_text())
+        restarted = test_app.GatewayEventTests.make_app(self, Path(self.temporary.name))
+        restarted._send = mock.Mock()
+        restarted._send_to_current = mock.Mock()
+        restarted._send_to_session = mock.Mock()
+        restarted.handle_update(test_app.text_update(
+            2, 3, "One drawing", reply_to_message={"message_id": card.message_id},
+        ))
+        restarted._send.assert_called_once()
+        restarted._send_to_current.assert_not_called()
+        restarted._send_to_session.assert_not_called()
+
+    def test_async_simultaneous_taps_and_completion_send_exactly_one_answer(self):
+        card = self.question()
+        pending = []
+        self.app._run_in_background = lambda name, target, *args: pending.append((target, args))
+        self.tap(card)
+        self.tap(card, 1)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(card.state, "sending")
+        self.assertNotIn("Reply received", self.messages[card.message_id])
+
+        def finish(thread, turn, text):
+            self.message("f", "Done with work", "final_answer")
+            self.complete()
+            self.loop()
+            return turn
+
+        self.app.codex.steer_turn = mock.Mock(side_effect=finish)
+        target, args = pending.pop()
+        target(*args)
+        self.app.codex.steer_turn.assert_called_once()
+        self.assertIn("Reply received", self.messages[card.message_id])
+        self.assertIn("Done with work", self.messages[self.view.message_id])
+        self.assertNotIn("One drawing", self.messages[self.view.message_id])
+
+    def test_async_long_label_never_changes_what_is_sent(self):
+        label = "Generate one image only, do not retry. " * 4
+        card = self.question(options=(label.strip(),))
+        self.assertIn(label.strip(), self.messages[card.message_id])
+        send = self.app.codex.steer_turn = mock.Mock(return_value="turn-stream")
+        self.tap(card)
+        send.assert_called_once_with("thread-stream", "turn-stream", label.strip())
+
+    def test_async_typed_answer_keeps_new_progress_below_the_user(self):
+        self.message("a", "Initial progress")
+        self.publish()
+        card = self.question()
+        self.message("b", "Work done before reply")
+        self.publish()
+        old_id = self.view.message_id
+        self.app.handle_update(test_app.text_update(
+            3, 4, "Other reply", reply_to_message={"message_id": card.message_id},
+        ))
+        self.message("c", "Work done after reply")
+        self.publish()
+        self.assertGreater(self.view.message_id, old_id)
+        self.assertIn("Work done before reply", self.messages[old_id])
+        self.assertNotIn("Work done before reply", self.messages[self.view.message_id])
+        self.assertIn("Work done after reply", self.messages[self.view.message_id])
 
     def test_native_item_phases_and_completion_text_are_not_duplicated(self) -> None:
         self.event("item/started", item={"type": "agentMessage", "id": "c", "phase": "commentary", "text": ""})

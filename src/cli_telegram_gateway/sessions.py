@@ -467,6 +467,19 @@ class SessionManager:
                 return None
             return session
 
+    def bind_question_message(self, chat_id: int, message_id: int, bot_key: str) -> None:
+        # Only a tombstone persists. Answers and callback tokens live with the turn.
+        with self._lock:
+            routes = self._state.setdefault("question_messages", {})
+            routes[self._message_key(chat_id, message_id, bot_key)] = True
+            while len(routes) > 500:
+                routes.pop(next(iter(routes)))
+            self._save_state()
+
+    def is_question_message(self, chat_id: int, message_id: int, bot_key: str) -> bool:
+        with self._lock:
+            return self._message_key(chat_id, message_id, bot_key) in self._state.get("question_messages", {})
+
     def command_route_for_message(
         self, chat_id: int, message_id: int, bot_key: str = "default"
     ) -> str | None:

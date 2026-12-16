@@ -42,6 +42,16 @@ def N_(text: str) -> str:
 
 
 ZH: dict[str, str] = {
+    "Choose {number}": "选择 {number}",
+    "Reply to this message. Work continues meanwhile.": "直接回复这条消息即可，其他工作会继续。",
+    "Choose an option or reply to this message. Work continues meanwhile.": "点选下方按钮，或直接回复这条消息。其他工作会继续。",
+    "Still working. You may still reply. Silence grants no permission.": "任务仍在进行，你还可以回复。未回复不会被视为授权。",
+    "✅ Reply received · {answer}": "✅ 已收到回复 · {answer}",
+    "⚠️ Delivery of your reply was not confirmed. It was not repeated.": "⚠️ 未能确认回复是否送达，已避免重复提交。",
+    "Question closed without a reply · {title}": "本轮已结束，未收到回复 · {title}",
+    "The reply could not be sent. Check the current task.": "回复发送失败，请查看当前任务。",
+    "This question is no longer active.": "该问题已处理或已失效。",
+    "Sending your reply…": "正在提交回复…",
     # Antigravity CLI
     "AGY returned a different conversation ID; the session was not switched.": "AGY 返回了不同的会话 ID，当前会话未切换。",
     "AGY exited without a terminal result. Check its local CLI logs before retrying.": "AGY 已退出但未返回最终结果，请先检查本地 CLI 日志再重试。",
