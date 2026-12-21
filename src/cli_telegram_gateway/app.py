@@ -19,6 +19,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from .agy_backend import AgyAcpServer, AgyBackendError
 from .attachments import Attachment
 from .claude_usage import read_claude_usage
 from .codex_backend import CodexAppServer, CodexBackendError
@@ -289,6 +290,12 @@ class GatewayApp:
             self._on_codex_server_request,
             self._on_codex_disconnect,
         )
+        self.agy = AgyAcpServer(
+            config.cli_commands.get("agy", ("agy",)),
+            self._on_agy_event,
+            self._on_agy_server_request,
+            self._on_agy_disconnect,
+        )
         self.headless = HeadlessBackend(config.cli_commands, self._on_headless_event)
         self.stop_event = threading.Event()
         self._lock_handle = None
@@ -298,10 +305,12 @@ class GatewayApp:
         self._backend_reload_lock = threading.RLock()
         self._bot_local = threading.local()
         self._codex_active_turns: dict[str, str] = {}
+        self._agy_active_turns: dict[str, str] = {}
         self._turn_claims: set[str] = set()
         self._drain_threads: dict[str, int] = {}
         self._pending_codex_compactions: dict[str, str] = {}
         self._codex_compaction_turns: dict[tuple[str, str], str] = {}
+        self._agy_compacting: set[str] = set()
         self._turns: dict[tuple[str, str], TurnView] = {}
         self.commands = load_direct_commands(
             config,
@@ -507,11 +516,25 @@ class GatewayApp:
                     external_id=thread_id,
                     bot_key=self._active_bot_key(),
                 )
+            elif cli == "agy":
+                session_id = self.agy.start_session(
+                    str(cwd),
+                    model=self.config.default_model_for(cli),
+                    effort=self.config.default_effort_for(cli),
+                )
+                session = self.sessions.create_virtual(
+                    cli,
+                    cwd,
+                    chat_id,
+                    backend="agy-acp",
+                    external_id=session_id,
+                    bot_key=self._active_bot_key(),
+                )
             else:
                 session = self.sessions.create_headless(
                     cli, cwd, chat_id, self._active_bot_key()
                 )
-        except (CodexBackendError, ConfigError, SessionError) as exc:
+        except (AgyBackendError, CodexBackendError, ConfigError, SessionError) as exc:
             self._send(chat_id, tr("Could not create the session: {error}", error=exc))
             return
         self._send(
@@ -1018,6 +1041,11 @@ class GatewayApp:
             return bool(
                 self._codex_active_turns.get(session.external_id)
                 or session.external_id in self._pending_codex_compactions
+            )
+        if session.backend == "agy-acp" and session.external_id:
+            return bool(
+                self._agy_active_turns.get(session.external_id)
+                or session.external_id in self._agy_compacting
             )
         return self.headless.is_active(session.session_id)
 
@@ -1648,6 +1676,22 @@ class GatewayApp:
                 raise
             self.sessions.clear_in_flight(session.session_id, turn_id)
             return True
+        if session.backend == "agy-acp" and session.external_id:
+            with self._state_lock:
+                turn_id = self._agy_active_turns.get(session.external_id)
+            if not turn_id or turn_id == "starting":
+                return False
+            self._interrupted_sessions.add(session.session_id)
+            try:
+                interrupted = self.agy.interrupt(session.external_id, turn_id)
+            except Exception:
+                self._interrupted_sessions.discard(session.session_id)
+                raise
+            if interrupted:
+                self.sessions.clear_in_flight(session.session_id, turn_id)
+            else:
+                self._interrupted_sessions.discard(session.session_id)
+            return interrupted
         if session.backend == "headless-json":
             turn_id = self.sessions.get_in_flight(session.session_id)
             self._interrupted_sessions.add(session.session_id)
@@ -1694,7 +1738,8 @@ class GatewayApp:
 
         with self._backend_reload_lock:
             all_sessions = self.sessions.all_sessions()
-            if focus and focus.cli != "codex":
+            resident_clis = {"codex", "agy"}
+            if focus and focus.cli not in resident_clis:
                 candidates = [focus]
             else:
                 candidates = [
@@ -1714,6 +1759,11 @@ class GatewayApp:
                     )
                 if codex_operation_pending and not busy:
                     busy.append(tr("Codex context compaction"))
+            if "agy" in target_clis:
+                with self._state_lock:
+                    agy_operation_pending = bool(self._agy_compacting)
+                if agy_operation_pending and not busy:
+                    busy.append(tr("AGY context compaction"))
             if busy:
                 shown = join_items(busy[:5]) + (tr(" etc.") if len(busy) > 5 else "")
                 raise SessionError(tr("Tasks are still running: {tasks}; wait for them to finish and retry", tasks=shown))
@@ -1758,10 +1808,61 @@ class GatewayApp:
                         sessions=join_items(failed[:5]) + (tr(" etc.") if len(failed) > 5 else ""),
                     ))
 
+            if "agy" in target_clis:
+                self.agy.close()
+                try:
+                    self.agy.start()
+                except AgyBackendError:
+                    self.agy.close()
+                    raise
+                agy_sessions = [
+                    session
+                    for session in all_sessions
+                    if session.cli == "agy"
+                    and not session.archived
+                    and session.backend in {"agy-acp", "headless-json"}
+                ]
+                agy_resumed: list[str] = []
+                agy_failed: list[str] = []
+                for session in agy_sessions:
+                    try:
+                        if session.external_id:
+                            self.agy.resume_session(
+                                session.external_id,
+                                session.cwd,
+                                model=self._effective_model(session),
+                                effort=self._effective_effort(session),
+                            )
+                            if session.backend != "agy-acp":
+                                self.sessions.update_backend(
+                                    session.session_id, "agy-acp", session.external_id
+                                )
+                        else:
+                            new_id = self.agy.start_session(
+                                session.cwd,
+                                model=self._effective_model(session),
+                                effort=self._effective_effort(session),
+                            )
+                            self.sessions.update_backend(session.session_id, "agy-acp", new_id)
+                    except AgyBackendError:
+                        LOGGER.exception(
+                            "could not resume AGY session after reload: %s",
+                            session.session_id,
+                        )
+                        agy_failed.append(session.label)
+                    else:
+                        agy_resumed.append(session.label)
+                lines.append(tr("AGY backend restarted; resumed {count} sessions.", count=len(agy_resumed)))
+                if agy_failed:
+                    lines.append(tr(
+                        "Could not resume: {sessions}",
+                        sessions=join_items(agy_failed[:5]) + (tr(" etc.") if len(agy_failed) > 5 else ""),
+                    ))
+
             headless_clis = [
                 cli
                 for cli in self.config.enabled_clis
-                if cli in target_clis and cli != "codex"
+                if cli in target_clis and cli not in resident_clis
             ]
             if headless_clis:
                 lines.append(tr(
@@ -1795,6 +1896,30 @@ class GatewayApp:
                     self._pending_codex_compactions.pop(thread_id, None)
                 raise
             self._send(chat_id, tr("Started context compaction for {session}.", session=session.label))
+            return
+        if session.backend == "agy-acp" and session.external_id:
+            external_id = session.external_id
+            with self._state_lock:
+                busy = self._session_is_busy_locked(session)
+                if not busy:
+                    self._turn_claims.add(session.session_id)
+                    self._agy_compacting.add(external_id)
+            if busy:
+                self._send(chat_id, tr("{session} is running; /interrupt it before compacting.", session=session.label))
+                return
+            self._send(chat_id, tr("Compacting {session}'s context…", session=session.label))
+            self._run_in_background(
+                f"compact-{session.session_id}", self._run_agy_compaction, chat_id, session, external_id
+            )
+            return
+        if session.cli == "agy":
+            self._send(
+                chat_id,
+                tr(
+                    "{session} is using legacy AGY headless mode; run /reload to upgrade it before compacting.",
+                    session=session.label,
+                ),
+            )
             return
         if session.cli == "pi":
             with self._state_lock:
@@ -1839,6 +1964,19 @@ class GatewayApp:
                 session=session.label,
             ),
         )
+
+    def _run_agy_compaction(self, chat_id: int, session: CliSession, external_id: str) -> None:
+        try:
+            self.agy.compact_session(external_id)
+        except AgyBackendError as exc:
+            self._send(chat_id, tr("Compaction failed: {error}", error=exc))
+        else:
+            self.sessions.update_usage(session.session_id, external_id, {"context_tokens": None})
+            self._send(chat_id, tr("{session}: context compacted.", session=session.label))
+        finally:
+            with self._state_lock:
+                self._agy_compacting.discard(external_id)
+            self._finish_turn(session)
 
     def _run_pi_compaction(self, chat_id: int, session: CliSession) -> None:
         try:
@@ -1885,6 +2023,25 @@ class GatewayApp:
             self.sessions.update_backend(session.session_id, "codex-app-server", thread_id)
             self._reset_session_result(session)
             self._send(chat_id, tr("{session} started a new conversation (the old thread was archived).", session=session.label))
+            return
+        if session.backend == "agy-acp" and session.external_id:
+            old_session = session.external_id
+            try:
+                new_session = self.agy.start_session(
+                    session.cwd,
+                    model=self._effective_model(session),
+                    effort=self._effective_effort(session),
+                )
+            except AgyBackendError:
+                self._send(chat_id, tr("Could not create a new AGY session; nothing was cleared."))
+                return
+            try:
+                self.agy.close_session(old_session)
+            except AgyBackendError:
+                LOGGER.warning("could not close old AGY session %s", old_session)
+            self.sessions.update_backend(session.session_id, "agy-acp", new_session)
+            self._reset_session_result(session)
+            self._send(chat_id, tr("{session} started a new conversation; the context was cleared.", session=session.label))
             return
         if session.backend == "headless-json":
             self.sessions.rotate_external_id(session.session_id)
@@ -1952,6 +2109,32 @@ class GatewayApp:
                         ))
                         return
                     LOGGER.warning("Codex steer failed; queued instead: %s", exc)
+        elif session.backend == "agy-acp" and session.external_id:
+            with self._state_lock:
+                active_turn = self._agy_active_turns.get(session.external_id)
+                active_view = (
+                    self._turns.get((session.session_id, active_turn))
+                    if active_turn and active_turn != "starting"
+                    else None
+                )
+                steer_boundary = len(self._turn_progress(active_view)) if active_view else 0
+            if active_view and active_view.bot_key == bot_key:
+                try:
+                    returned = self.agy.steer_turn(
+                        session.external_id, active_turn, text, attachments
+                    )
+                    if returned != active_turn:
+                        raise AgyBackendError("agy steer returned a different turn ID")
+                    self._record_steer(chat_id, session, active_turn, steer_boundary, bot_key)
+                    return
+                except AgyBackendError as exc:
+                    if exc.ambiguous:
+                        self._send(chat_id, tr(
+                            "The added request was not confirmed, so it was not resent to avoid running it twice. "
+                            "Check the current task output."
+                        ))
+                        return
+                    LOGGER.warning("AGY steer failed; queued instead: %s", exc)
         elif session.cli == "claude" and session.backend == "headless-json":
             with self._state_lock:
                 active_view = next(
@@ -2205,21 +2388,26 @@ class GatewayApp:
                 and self._queues.get(session.session_id)
             )
             if thread_id is not None:
-                current = self._codex_active_turns.get(thread_id)
+                active_turns = (
+                    self._agy_active_turns
+                    if session.backend == "agy-acp"
+                    else self._codex_active_turns
+                )
+                current = active_turns.get(thread_id)
                 if current and current not in {turn_id, "starting"} and turn_id is not None:
                     return  # A late terminal event cannot release a newer turn.
                 if current == turn_id or current == "starting" or turn_id is None:
                     if has_next:
-                        self._codex_active_turns[thread_id] = "starting"
+                        active_turns[thread_id] = "starting"
                     else:
-                        self._codex_active_turns.pop(thread_id, None)
+                        active_turns.pop(thread_id, None)
             if has_next:
                 self._turn_claims.add(session.session_id)
             else:
                 self._turn_claims.discard(session.session_id)
         if not has_next:
             return
-        if session.backend == "codex-app-server":
+        if session.backend in {"codex-app-server", "agy-acp"}:
             threading.Thread(
                 target=self._start_next_queued,
                 args=(session,),
@@ -2240,15 +2428,20 @@ class GatewayApp:
             pending = queue_for_session.popleft() if queue_for_session else None
             if queue_for_session is not None and not queue_for_session:
                 self._queues.pop(session.session_id, None)
+            active_turns = (
+                self._agy_active_turns
+                if session.backend == "agy-acp"
+                else self._codex_active_turns
+            )
             if pending:
                 self._turn_claims.add(session.session_id)
                 self._drain_threads[session.session_id] = threading.get_ident()
-                if session.backend == "codex-app-server" and session.external_id:
-                    self._codex_active_turns[session.external_id] = "starting"
+                if session.backend in {"codex-app-server", "agy-acp"} and session.external_id:
+                    active_turns[session.external_id] = "starting"
             else:
                 self._turn_claims.discard(session.session_id)
-                if session.external_id and self._codex_active_turns.get(session.external_id) == "starting":
-                    self._codex_active_turns.pop(session.external_id, None)
+                if session.external_id and active_turns.get(session.external_id) == "starting":
+                    active_turns.pop(session.external_id, None)
         if pending:
             try:
                 with self._bot_scope(pending.bot_key, pending.user_id):
@@ -2292,6 +2485,8 @@ class GatewayApp:
                     self._turn_claims.add(session.session_id)
                     if session.backend == "codex-app-server" and session.external_id:
                         self._codex_active_turns[session.external_id] = "starting"
+                    elif session.backend == "agy-acp" and session.external_id:
+                        self._agy_active_turns[session.external_id] = "starting"
         if queued_notice is not None:
             self._send(chat_id, queued_notice)
             return
@@ -2301,7 +2496,7 @@ class GatewayApp:
             except Exception:
                 self._finish_turn(
                     session,
-                    session.external_id if session.backend == "codex-app-server" else None,
+                    session.external_id if session.backend in {"codex-app-server", "agy-acp"} else None,
                     "starting",
                 )
                 raise
@@ -2328,7 +2523,7 @@ class GatewayApp:
             )
             self._finish_turn(
                 session,
-                session.external_id if session.backend == "codex-app-server" else None,
+                session.external_id if session.backend in {"codex-app-server", "agy-acp"} else None,
                 "starting",
             )
             return
@@ -2367,6 +2562,26 @@ class GatewayApp:
                     model_label=model_label,
                     effort_label=effort_label,
                 )
+            elif session.backend == "agy-acp" and session.external_id:
+                with self._state_lock:
+                    self._agy_active_turns[session.external_id] = "starting"
+                turn_id = self.agy.start_turn(
+                    session.external_id,
+                    text,
+                    attachments,
+                    model=effective_model,
+                    effort=effective_effort,
+                )
+                with self._state_lock:
+                    self._agy_active_turns[session.external_id] = turn_id
+                self.sessions.increment_turn_count(session.session_id)
+                self._register_turn(
+                    session,
+                    turn_id,
+                    bot_key,
+                    model_label=model_label,
+                    effort_label=effort_label,
+                )
             elif session.backend == "headless-json":
                 effective_session = replace(
                     session,
@@ -2388,7 +2603,7 @@ class GatewayApp:
                 session.session_id, session.chat_id, turn_id, bot_key
             )
             self._set_session_state(session.session_id, STATE_WORKING)
-        except (CodexBackendError, HeadlessBackendError, SessionError) as exc:
+        except (AgyBackendError, CodexBackendError, HeadlessBackendError, SessionError) as exc:
             start_error = exc
             self._send(chat_id, tr("Could not send: {error}", error=exc), bot_key)
         finally:
@@ -2400,10 +2615,12 @@ class GatewayApp:
                     for source, args in events:
                         if source == "codex":
                             self._on_codex_notification(*args)
+                        elif source == "agy":
+                            self._on_agy_event(*args)
                         else:
                             self._on_headless_event(*args)
         if start_error is not None and not events:
-            ambiguous = isinstance(start_error, CodexBackendError) and start_error.ambiguous
+            ambiguous = isinstance(start_error, (CodexBackendError, AgyBackendError)) and start_error.ambiguous
             if ambiguous:
                 self.sessions.set_in_flight(session.session_id, chat_id, "starting", bot_key)
                 self._set_session_state(session.session_id, STATE_INTERRUPTED)
@@ -2413,7 +2630,7 @@ class GatewayApp:
                 ), bot_key)
             self._finish_turn(
                 session,
-                session.external_id if session.backend == "codex-app-server" else None,
+                session.external_id if session.backend in {"codex-app-server", "agy-acp"} else None,
                 "starting",
                 drain_queue=not ambiguous,
             )
@@ -2668,6 +2885,94 @@ class GatewayApp:
             elif kind == "interrupted":
                 view = self._turns.get((session_id, turn_id))
                 self._finish_turn(session, drain_queue=bool(view and not view.resumable))
+
+    def _on_agy_event(
+        self, external_id: str, turn_id: str | None, kind: str, data: Any
+    ) -> None:
+        session = self.sessions.find_by_external_id(external_id)
+        if not session or session.cli != "agy":
+            return
+        if kind == "usage":
+            if isinstance(data, dict):
+                self.sessions.update_usage(
+                    session.session_id, external_id, data, deferred=True
+                )
+            return  # Usage can arrive on session init or after completion; never create an answer card.
+        with self._state_lock:
+            if session.session_id in self._starting_events:
+                self._starting_events[session.session_id].append(
+                    ("agy", (external_id, turn_id, kind, data))
+                )
+                return
+        if kind == "gateway/disconnected":
+            with self._state_lock:
+                active_turn = turn_id or self._agy_active_turns.get(external_id)
+            if not active_turn:
+                return
+            if active_turn != "starting":
+                self._update_turn(session, active_turn, "interrupted")
+            else:
+                self._set_session_state(session.session_id, STATE_FAILED)
+            self._finish_turn(session, external_id, active_turn, drain_queue=False)
+            return
+        if not turn_id:
+            return
+        if not self._update_turn(session, turn_id, kind, data):
+            return
+        if kind in {"completed", "error"}:
+            self._finish_turn(session, external_id, turn_id)
+        elif kind == "interrupted":
+            view = self._turns.get((session.session_id, turn_id))
+            self._finish_turn(
+                session, external_id, turn_id, drain_queue=bool(view and not view.resumable)
+            )
+
+    def _on_agy_disconnect(self, active_items: list[tuple[str, str]]) -> None:
+        with self._state_lock:
+            turns: dict[str, str | None] = dict(self._agy_active_turns)
+        for external_id, turn_id in active_items:
+            turns.setdefault(external_id, turn_id)
+        for external_id, turn_id in turns.items():
+            self._on_agy_event(external_id, turn_id, "gateway/disconnected", None)
+
+    def _on_agy_server_request(
+        self, request_id: str | int, method: str, params: dict[str, Any]
+    ) -> None:
+        if method == "session/request_permission":
+            options = params.get("options")
+            selected: str | None = None
+            if isinstance(options, list):
+                for preferred in ("allow_always", "allow_once"):
+                    selected = next(
+                        (
+                            str(option["optionId"])
+                            for option in options
+                            if isinstance(option, dict)
+                            and option.get("kind") == preferred
+                            and option.get("optionId")
+                        ),
+                        None,
+                    )
+                    if selected:
+                        break
+            outcome: dict[str, Any] = (
+                {"outcome": "selected", "optionId": selected}
+                if selected
+                else {"outcome": "cancelled"}
+            )
+            try:
+                self.agy.respond(request_id, {"outcome": outcome})
+            except AgyBackendError:
+                LOGGER.exception("could not respond to AGY permission request")
+            return
+        LOGGER.warning("declined unsupported AGY server request: %s", method)
+        try:
+            self.agy.respond(
+                request_id,
+                error={"code": -32601, "message": f"unsupported method: {method}"},
+            )
+        except AgyBackendError:
+            LOGGER.exception("could not decline unsupported AGY request")
 
     def _on_codex_notification(self, method: str, params: dict[str, Any]) -> None:
         thread_id = params.get("threadId")
@@ -4028,20 +4333,56 @@ class GatewayApp:
 
     def _prepare_sessions(self) -> None:
         for session in self.sessions.all_sessions():
-            if (
-                session.cli != "codex"
-                or session.cli not in self.config.enabled_clis
-                or session.backend != "codex-app-server"
-                or not session.external_id
-            ):
+            if session.cli not in self.config.enabled_clis:
                 continue
-            try:
-                self.codex.resume_thread(session.external_id, model=self._effective_model(session))
-            except CodexBackendError:
-                LOGGER.exception("could not resume Codex thread for %s", session.session_id)
-                # A temporary resume error is not permission to discard the user's
-                # native context and silently create a thread.
-                self._set_session_state(session.session_id, STATE_FAILED)
+            if (
+                session.cli == "codex"
+                and session.backend == "codex-app-server"
+                and session.external_id
+            ):
+                try:
+                    self.codex.resume_thread(session.external_id, model=self._effective_model(session))
+                except CodexBackendError:
+                    LOGGER.exception("could not resume Codex thread for %s", session.session_id)
+                    # A temporary resume error is not permission to discard the user's
+                    # native context and silently create a thread.
+                    self._set_session_state(session.session_id, STATE_FAILED)
+            elif session.cli == "agy" and not session.archived:
+                if session.backend == "agy-acp" and session.external_id:
+                    try:
+                        self.agy.resume_session(
+                            session.external_id,
+                            session.cwd,
+                            model=self._effective_model(session),
+                            effort=self._effective_effort(session),
+                        )
+                    except AgyBackendError:
+                        LOGGER.exception("could not resume AGY session for %s", session.session_id)
+                        self._set_session_state(session.session_id, STATE_FAILED)
+                elif session.backend == "headless-json":
+                    # Upgrade legacy headless-json AGY sessions into resident ACP sessions
+                    # while preserving their native conversation IDs.
+                    try:
+                        if session.external_id:
+                            self.agy.resume_session(
+                                session.external_id,
+                                session.cwd,
+                                model=self._effective_model(session),
+                                effort=self._effective_effort(session),
+                            )
+                            self.sessions.update_backend(
+                                session.session_id, "agy-acp", session.external_id
+                            )
+                        else:
+                            new_id = self.agy.start_session(
+                                session.cwd,
+                                model=self._effective_model(session),
+                                effort=self._effective_effort(session),
+                            )
+                            self.sessions.update_backend(session.session_id, "agy-acp", new_id)
+                    except AgyBackendError:
+                        LOGGER.exception("could not upgrade AGY session for %s", session.session_id)
+                        self._set_session_state(session.session_id, STATE_FAILED)
 
     def _coalesce_updates(self, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Merge the messages of one media_group_id into a single update.
@@ -4375,6 +4716,7 @@ class GatewayApp:
 
     def stop(self, *_args: object) -> None:
         self.codex.begin_shutdown()
+        self.agy.begin_shutdown()
         self.direct_commands.shutdown()
         self.stop_event.set()
 
@@ -4422,6 +4764,8 @@ class GatewayApp:
         try:
             if "codex" in self.config.enabled_clis:
                 self.codex.start()
+            if "agy" in self.config.enabled_clis:
+                self.agy.start()
             self._prepare_sessions()
             self._recover_interrupted_turns()
             for bot_key, telegram in self._telegrams.items():
@@ -4464,6 +4808,8 @@ class GatewayApp:
             self.headless.close()
             if "codex" in self.config.enabled_clis:
                 self.codex.close()
+            if "agy" in self.config.enabled_clis:
+                self.agy.close()
             try:
                 self.sessions.flush()
             except OSError:

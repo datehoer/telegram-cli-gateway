@@ -52,6 +52,35 @@ def codex_usage(value: Any) -> dict[str, Any]:
     return result
 
 
+def agy_acp_usage(value: Any) -> dict[str, Any]:
+    """Parse AGY ACP usage_update notifications and session/prompt usage blocks."""
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, Any] = {}
+    window = token_count(value.get("size"))
+    if window:
+        result["context_window"] = window
+    used = token_count(value.get("used"))
+    if used is not None and used > 0:
+        result["context_tokens"] = used
+        result["context_basis"] = "request"
+    meta = value.get("_meta")
+    antigravity = meta.get("antigravity") if isinstance(meta, dict) else None
+    turn_usage = antigravity.get("turnUsage") if isinstance(antigravity, dict) else None
+    counters = turn_usage if isinstance(turn_usage, dict) else value
+    for source, target in (
+        ("inputTokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("cachedReadTokens", "cache_read_tokens"),
+        ("cachedWriteTokens", "cache_write_tokens"),
+        ("totalTokens", "total_tokens"),
+    ):
+        count = token_count(counters.get(source))
+        if count is not None:
+            result[target] = count
+    return result
+
+
 def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
     if cli == "dsh":
         usage = value.get("usage")
