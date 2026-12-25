@@ -27,7 +27,7 @@ The product boundary and engineering principles are documented in [`AGENTS.md`](
 - Updates are handled one at a time across all Bot entrances, so slow self-contained actions run off that path: send-file uploads, `/status` and `/context` probes, the `/model` picker, and Pi `/compact` (input sent during a Pi compaction is queued and starts when it finishes). `/interrupt` and the other bots stay responsive meanwhile, and a repeated tap on a send button during its upload is ignored
 - `/tgstats` shows today's and the last 7 days' Telegram new messages, edits, failures, 429s, and local deferrals; aggregated in UTC, retained for 14 days, written to disk at most every 30 seconds and on shutdown, and it records neither message content nor chat_id
 - `/status` shows the current CLI, model, effort, running/queued state, context usage, and Codex/Claude account quotas (remaining percentage and reset time, plus Codex additional credits when reported). Codex quota reads time out after 5 seconds; Claude native diagnostics share an 8-second deadline. Failures preserve local session status and saved context usage
-- `/context` shows the latest native context-usage snapshot and remaining space when the CLI reports a window size. Codex reports the latest request separately from cumulative session tokens; Claude/Grok use the latest main-agent input, including cache tokens, and Pi uses the latest successful response. Window sizes and balances are never guessed. These commands create no model turn; snapshots survive gateway restarts (live reports are saved with the next state change or on shutdown, so a crash can lose only the latest ones) and are cleared on `/clear`, with context occupancy invalidated after compaction until the next report. Existing Claude sessions can backfill missing context on `/status` or `/context` from their native JSONL history (`CLAUDE_CONFIG_DIR` or `~/.claude`), with the original report time shown; failed/zero-token replies, subagents, discarded branches, and pre-compaction usage are excluded. Reads are limited to the last 8 MiB of the selected session file, and only numeric usage metadata is saved. Other older sessions acquire a snapshot on their next native report. Grok/Pi account quotas are not exposed by the current integrations
+- `/context` shows the latest native context-usage snapshot and remaining space when the CLI reports a window size. Codex reports the latest request separately from cumulative session tokens; Claude/Grok use the latest main-agent input, including cache tokens, and Pi uses the latest successful response. Window sizes and balances are never guessed. These commands create no model turn; snapshots survive gateway restarts (live reports are flushed by the publisher, with state changes or on shutdown, so a crash can lose only the latest ones) and are cleared on `/clear`, with context occupancy invalidated after compaction until the next report. Existing Claude sessions can backfill missing context on `/status` or `/context` from their native JSONL history (`CLAUDE_CONFIG_DIR` or `~/.claude`), with the original report time shown; failed/zero-token replies, subagents, discarded branches, and pre-compaction usage are excluded. Reads are limited to the last 8 MiB of the selected session file, and only usage metadata and the model label are saved. Other older sessions acquire a snapshot on their next native report. Grok/Pi account quotas are not exposed by the current integrations
 - Claude window sizes and plan quotas come from its SDK controls, not a model-name table or terminal scraping. Each query starts a bounded ephemeral CLI process with session persistence, hooks, and MCP startup disabled. `get_context_usage` uses `detail: summary` to avoid token-count API requests; `/status` also reads `get_usage` with `skip_behaviors: true` to avoid scanning unrelated transcripts. The probe sends only control requests, neither resumes nor writes a native conversation, and never substitutes its empty conversation's usage for the selected session's snapshot. Unsupported controls, timeouts, and API-key/provider sessions without plan quotas are reported explicitly
 - Native Rich Markdown rendering for tables, headings, lists, task lists, links, quotes, formulas, and code blocks
 - Automatic fallback to safe HTML/plain text when Rich Messages are unavailable
@@ -41,6 +41,16 @@ The product boundary and engineering principles are documented in [`AGENTS.md`](
 - Optional Relay Pages companion: agents publish long replies as private, password-protected reading pages and answer in Telegram with a summary and the link. It runs as its own service and the gateway does not depend on it; see [`extensions/relay-pages/README.md`](extensions/relay-pages/README.md)
 
 Voice notes reach the CLI as plain OGG files; voice transcription and text-to-speech are not wired up yet.
+
+## Operations and recovery
+
+- Use `/status` for model selection, current turn overrides, usage and quota. `/model` distinguishes a gateway default, a live native selection and the last reported model. A provider can route again on the next request. No test prompt is sent to discover a default.
+- `/versions` checks the binaries a new process would use and the Claude login state. `/health` reports the build, dispatch and queue counts, oldest waits, publisher heartbeat and errors, download and upload activity and received storage. `/tgstats` covers Telegram API calls.
+- Queued prompts and attachment references are private state. After restart, inspect `/tasks`, resolve interrupted work with `/resume` or `/cancel`, then run `/drain [session]` to continue a paused queue. A start without an acknowledgement requires manual review even with AUTO_RESUME enabled. Dispatch receipts warn about interrupted handling without replaying input.
+- Check `/outbox` in the originating bot and chat. If a send might already have succeeded, check the chat before `/resend ID`. This sends the saved answer without another CLI turn or automatic file upload. `/dismiss ID` discards that receipt. Session deletion also discards its saved answers. The state file keeps at most 32 pending CLI results, up to 512 KiB per rendered answer. Larger answers use a native-history notice. Results older than seven days expire at startup or on insert. This does not recover extension output or guarantee exactly-once delivery.
+- A reply to a retired session card stops with a warning. Both `/stop` and `/delete` request confirmation. Use `/interrupt` to stop work while keeping the session.
+- Uploads remain in private storage after session removal because native histories and saved queues can still reference them. Review storage with `/health` and check references before pruning manually. Never delete the entire development runtime on a host using its local Bot API volume.
+- The same user must run only one gateway per bot token. A token lock shared across checkouts supplements the runtime lock. Use separate test credentials and a separate runtime.
 
 ## Permission Mode
 
@@ -94,7 +104,7 @@ GATEWAY_LANGUAGE=en
 
 `GATEWAY_LANGUAGE` sets the language of the gateway's own Telegram text: replies, buttons, the `/` menu and `/help`. It is `en` (English) by default; `zh` switches to Chinese. Extensions receive it as `TG_LANGUAGE`. It does not change what the CLIs answer, and logs and the prompts the gateway sends to CLIs stay English. The Chinese text lives in `src/cli_telegram_gateway/i18n.py`; every string passed to `tr()` needs an entry there, which `tests/test_i18n.py` checks.
 
-With `AUTO_RESUME=true`, the gateway automatically continues tasks that were interrupted by an unexpected restart (excluding tasks you stopped with `/interrupt`); the default is `false`, in which case you reply `/resume` to recover manually or `/cancel` to give up.
+With `AUTO_RESUME=true`, the gateway automatically continues eligible confirmed tasks without paused queues that were interrupted by an unexpected restart (excluding tasks you stopped with `/interrupt`); the default is `false`, in which case you reply `/resume` to recover manually or `/cancel` to give up.
 
 `ENABLED_CLIS` can restrict one gateway instance to specific CLIs, for example `ENABLED_CLIS=codex`. Disabled CLIs can neither create nor switch sessions, and when Codex is disabled its app-server is not started at all.
 
@@ -108,16 +118,12 @@ profile. DSH headless does not expose per-invocation model or effort flags, so T
 
 Antigravity is opt-in: set `CLI_AGY` to the installed executable (an absolute path is
 recommended for systemd), append `agy` to `ENABLED_CLIS`, and use `/new agy [dir]`.
-`DEFAULT_AGY_MODEL` and `DEFAULT_AGY_EFFORT` work like other CLI defaults. Each task
-runs `agy --print` with streaming JSON and bypass permissions; its returned native
-conversation ID is saved before subsequent turns use `--conversation`. Messages
-received mid-turn queue FIFO. `/clear` starts a new native conversation; `/interrupt`
-terminates the local process group. Interrupted work is never replayed automatically
-by the adapter, and a task without a saved native ID cannot be resumed. Existing
-gateway `AUTO_RESUME` policy applies only when that ID is available. Native histories
-stay with agy; the gateway stores no duplicate transcript. Usage counters are shown
-without treating their total as current context occupancy. Attachments are passed as
-local paths; this does not promise support for every image or media format.
+`DEFAULT_AGY_MODEL` and `DEFAULT_AGY_EFFORT` work like other CLI defaults. The gateway runs a resident
+`agy acp` process, persists the native session ID and uses ACP resume, cancel and
+compaction. Mid-turn messages queue in order. ACP settings provide the model and
+effort, including `none` where supported. `/status` also reads `agy usage --json`.
+A task without a saved native ID cannot be resumed. Native histories stay with agy.
+Attachments are passed as local paths.
 
 Authentication remains owned by agy. Configure a Gemini API key or an appropriate
 enterprise route for third-party application use. Google documents that wrapping
@@ -159,8 +165,11 @@ Extensions bundled with the repository:
 
 | Command | Description |
 |---|---|
+| `/pansou` | Search with grouped results and paging |
 | `/example` | Sample extension demonstrating argv / `@@PROGRESS` / artifact paths |
 | `/bili` | Bilibili download: `/bili <URL\|BV-id> [quality]`, supporting cookie and QR login, multi-part videos, and audio-only extraction. Usage and the pitfalls already hit are documented in [`extensions/bilibili/README.md`](extensions/bilibili/README.md) |
+
+The live release also copies the separately installed `/article` extension from the host vendor directory. Check `/commands` to see what loaded.
 
 Full field reference, plugin contract, and security boundary: [`extensions/README.md`](extensions/README.md).
 
@@ -174,6 +183,12 @@ Full field reference, plugin contract, and security boundary: [`extensions/READM
 /sessions
 /tasks
 /tgstats
+/health
+/versions
+/outbox
+/resend <receipt>
+/dismiss <receipt>
+/drain [session]
 /status
 /context
 /rename codex-abcd main-project
@@ -200,6 +215,18 @@ The project manages its local `.venv` with `uv`; `scripts/run.sh` prefers to lau
 Run status in a direct message starts as a Rich Message that is edited in place every 10 seconds for the duration of the task (answer, current command, elapsed seconds); when the task completes, the same message is edited into the final answer with artifact buttons attached, and if the edit fails the gateway falls back to a safe HTML message. When Codex or Claude produced progress narration before a marked final answer, that narration stays as reading records and the final answer is sent as its own message. No temporary Drafts are used, because an interrupted Draft cannot be finalized by the gateway and leaves an unremovable "loading" bubble.
 
 ## systemd User Service
+
+On the managed host, `/srv/live/telegram-gateway` points to a sealed release.
+Production state is in `/var/lib/telegram-gateway-live/state`. Use
+`prepare-live-release telegram-gateway <commit>`, then pass the prepared directory
+to `scripts/activate_gateway.py` in a separate systemd user unit. It waits for a
+stable idle window and aborts on timeout. With the poller handshake, it also waits
+for every bot and worker to drain. The initial migration from an older release
+uses a best-effort process and state check instead. The live host uses the local
+Bot API with a 1 GiB send limit and image-only automatic sending (up to three images
+of at most 10 MiB each). Other eligible files keep their send buttons.
+
+For initial installation of the unit after preparing the live link:
 
 ```bash
 mkdir -p ~/.config/systemd/user

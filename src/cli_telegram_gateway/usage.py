@@ -68,6 +68,9 @@ def agy_acp_usage(value: Any) -> dict[str, Any]:
     antigravity = meta.get("antigravity") if isinstance(meta, dict) else None
     turn_usage = antigravity.get("turnUsage") if isinstance(antigravity, dict) else None
     counters = turn_usage if isinstance(turn_usage, dict) else value
+    model = counters.get("modelId") or counters.get("model")
+    if isinstance(model, str) and model:
+        result["model"] = model[:160]
     for source, target in (
         ("inputTokens", "input_tokens"),
         ("outputTokens", "output_tokens"),
@@ -97,6 +100,9 @@ def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
             target: count for source, target in fields.items()
             if (count := token_count(usage.get(source))) is not None
         }
+        model = value.get("model") or usage.get("model")
+        if isinstance(model, str) and model:
+            result["model"] = model[:160]
         input_tokens = result.get("input_tokens")
         if input_tokens is not None:
             result["context_tokens"] = (
@@ -123,11 +129,11 @@ def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
         if kind == "compaction_end" and not value.get("aborted") and not value.get("errorMessage"):
             return {"context_tokens": None}
         message = value.get("message")
-        if kind != "message_end" or not isinstance(message, dict) or message.get("role") != "assistant":
+        if kind not in {"message_start", "message_end"} or not isinstance(message, dict) or message.get("role") != "assistant":
             return {}
         if message.get("stopReason") in {"error", "aborted"}:
             return {}
-        usage = message.get("usage")
+        usage = message.get("usage") if kind == "message_end" else None
         fields = {
             "input": "input_tokens", "output": "output_tokens",
             "cacheRead": "cache_read_tokens", "cacheWrite": "cache_write_tokens",
@@ -139,6 +145,13 @@ def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
             return {}
         if kind == "system" and value.get("subtype") == "compact_boundary":
             return {"context_tokens": None}
+        if kind == "stream_event":
+            event = value.get("event")
+            if isinstance(event, dict) and event.get("type") == "message_start":
+                started = event.get("message")
+                model = started.get("model") if isinstance(started, dict) else None
+                if isinstance(model, str) and model:
+                    return {"model": model[:160]}
         message = value.get("message") if kind == "assistant" else value
         if kind not in {"assistant", "result", "system"} or not isinstance(message, dict):
             return {}
@@ -149,6 +162,8 @@ def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
             "cache_creation_input_tokens": "cache_write_tokens",
         }
     model = message.get("model")
+    if cli == "pi" and isinstance(model, str) and isinstance(message.get("provider"), str):
+        model = f"{message['provider']}/{model}"
     if isinstance(model, str) and model:
         result["model"] = model[:160]
     counts = {}
@@ -179,6 +194,8 @@ def headless_usage(cli: str, value: dict[str, Any]) -> dict[str, Any]:
     if cli != "pi" and kind == "result":
         models = value.get("modelUsage")
         if isinstance(models, dict):
+            if len(models) == 1 and "model" not in result:
+                result["model"] = next(iter(models))[:160]
             windows = {
                 model: window for model, metrics in models.items()
                 if isinstance(metrics, dict) and (window := token_count(metrics.get("contextWindow")))

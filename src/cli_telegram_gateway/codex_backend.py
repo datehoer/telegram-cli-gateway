@@ -10,7 +10,6 @@ from typing import Any
 
 from .attachments import Attachment
 
-
 LOGGER = logging.getLogger("telegram-cli-gateway.codex")
 
 
@@ -43,6 +42,7 @@ class CodexAppServer:
         self._pending_lock = threading.Lock()
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._next_id = 1
+        self._settings: dict[str, tuple[str | None, str | None]] = {}
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._closing = threading.Event()
@@ -51,6 +51,7 @@ class CodexAppServer:
     def start(self) -> None:
         if self.process and self.process.poll() is None:
             return
+        self._settings.clear()
         self._closing.clear()
         self._disconnected.clear()
         try:
@@ -234,7 +235,9 @@ class CodexAppServer:
             params["model"] = model
         result = self.request("thread/start", params)
         try:
-            return str(result["thread"]["id"])
+            thread_id = str(result["thread"]["id"])
+            self.record_settings(thread_id, result)
+            return thread_id
         except (KeyError, TypeError) as exc:
             raise CodexBackendError("thread/start response did not include a thread ID") from exc
 
@@ -246,7 +249,19 @@ class CodexAppServer:
         }
         if model:
             params["model"] = model
-        self.request("thread/resume", params)
+        self.record_settings(thread_id, self.request("thread/resume", params))
+
+    def record_settings(self, thread_id: str, result: Any) -> None:
+        if isinstance(result, dict):
+            model = result.get("model")
+            effort = result.get("reasoningEffort", result.get("effort"))
+            self._settings[thread_id] = (
+                model if isinstance(model, str) else None,
+                effort if isinstance(effort, str) else None,
+            )
+
+    def settings(self, thread_id: str) -> tuple[str | None, str | None]:
+        return self._settings.get(thread_id, (None, None))
 
     def start_turn(
         self,
@@ -326,3 +341,4 @@ class CodexAppServer:
     def archive_thread(self, thread_id: str) -> None:
         """Archive a thread so it leaves the active list (/clear archives the old thread)."""
         self.request("thread/archive", {"threadId": thread_id})
+        self._settings.pop(thread_id, None)

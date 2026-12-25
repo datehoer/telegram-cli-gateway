@@ -15,7 +15,6 @@ from .attachments import Attachment
 from .i18n import tr
 from .usage import agy_acp_usage
 
-
 LOGGER = logging.getLogger("telegram-cli-gateway.agy")
 
 
@@ -382,7 +381,7 @@ class AgyAcpServer:
     ) -> None:
         options = payload.get("configOptions")
         if not isinstance(options, list):
-            return
+            options = []
         model_val: str | None = None
         effort_val: str | None = None
         for option in options:
@@ -411,6 +410,11 @@ class AgyAcpServer:
                 if initial and cfg.default_effort is None:
                     cfg.default_effort = effort_val
                 cfg.current_effort = effort_val
+
+    def settings(self, session_id: str) -> tuple[str | None, str | None]:
+        with self._state_lock:
+            cfg = self._session_configs.get(session_id)
+            return (cfg.current_model, cfg.current_effort) if cfg else (None, None)
 
     def _apply_config(
         self,

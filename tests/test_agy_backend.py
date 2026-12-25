@@ -167,7 +167,7 @@ class AgyBackendTests(unittest.TestCase):
         self.addCleanup(clear_listing_cache)
         script = "print('You are logged in'); print('MODEL NAME'); print('gemini-test-high Gemini Test'); print('claude-test Claude Test'); print('gemini-test-high Gemini Test')"
         self.assertEqual(list_models("agy", (sys.executable, "-c", script)), ["gemini-test-high", "claude-test"])
-        self.assertEqual(list_efforts("agy"), ["low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(list_efforts("agy"), ["low", "medium", "high", "xhigh", "max", "none"])
 
     def test_configuration_accepts_agy_but_keeps_existing_default_clis(self):
         with tempfile.TemporaryDirectory() as cwd:

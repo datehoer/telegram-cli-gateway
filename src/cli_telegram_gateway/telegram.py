@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -36,11 +37,12 @@ VIDEO_THUMBNAIL_MAX_BYTES = 200 * 1000
 
 
 class TelegramError(RuntimeError):
-    def __init__(self, message: str, retry_after: float | None = None, *, fallback_allowed: bool = True) -> None:
+    def __init__(self, message: str, retry_after: float | None = None, *, fallback_allowed: bool = True, uncertain: bool = False) -> None:
         super().__init__(message)
         self.retry_after = retry_after
         self.message_ids: list[int] = []
         self.fallback_allowed = fallback_allowed
+        self.uncertain = uncertain
 
 
 def _retry_after(body: object) -> float | None:
@@ -237,22 +239,23 @@ class TelegramClient:
             )
             raise TelegramError(
                 f"Telegram {method} failed: {detail}",
+                uncertain=exc.code >= 500 and method in {"sendMessage", "sendRichMessage"},
                 retry_after=self._record_flood_wait(method, raw_retry_after),
                 fallback_allowed=exc.code in {400, 404},
             ) from exc
-        except (OSError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+        except (OSError, urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException) as exc:
             self._metrics.record(method, "failed")
             reason = getattr(exc, "reason", exc)
             raise TelegramError(
-                f"Telegram {method} {connection_error}: {reason}", fallback_allowed=False
+                f"Telegram {method} {connection_error}: {reason}", fallback_allowed=False, uncertain=method in {"sendMessage", "sendRichMessage"}
             ) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             self._metrics.record(method, "failed")
-            raise TelegramError(f"Telegram {method} returned invalid JSON", fallback_allowed=False) from exc
+            raise TelegramError(f"Telegram {method} returned invalid JSON", fallback_allowed=False, uncertain=method in {"sendMessage", "sendRichMessage"}) from exc
 
         if not isinstance(body, dict):
             self._metrics.record(method, "failed")
-            raise TelegramError(f"Telegram {method} returned a non-object response", fallback_allowed=False)
+            raise TelegramError(f"Telegram {method} returned a non-object response", fallback_allowed=False, uncertain=method in {"sendMessage", "sendRichMessage"})
         if not body.get("ok"):
             raw_retry_after = _retry_after(body)
             self._metrics.record(
@@ -262,9 +265,18 @@ class TelegramClient:
                 f"Telegram {method} failed: {body.get('description', 'unknown error')}",
                 retry_after=self._record_flood_wait(method, raw_retry_after),
                 fallback_allowed=body.get("error_code") in {400, 404},
+                uncertain=method in {"sendMessage", "sendRichMessage"} and body.get("error_code") in (500, 502, 503, 504),
             )
+        result = body.get("result")
+        if method in {"sendMessage", "sendRichMessage"}:
+            message_id = result.get("message_id") if isinstance(result, dict) else None
+            if type(message_id) is not int or message_id <= 0:
+                self._metrics.record(method, "failed")
+                raise TelegramError(
+                    f"Telegram {method} did not confirm a message ID", uncertain=True, fallback_allowed=False
+                )
         self._metrics.record(method, "success")
-        return body.get("result")
+        return result
 
     def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {

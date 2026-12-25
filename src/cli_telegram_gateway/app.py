@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import shlex
 import signal
@@ -23,6 +24,11 @@ from .agy_backend import AgyAcpServer, AgyBackendError
 from .attachments import Attachment
 from .claude_usage import read_claude_usage
 from .codex_backend import CodexAppServer, CodexBackendError
+from .command_results import (
+    MAX_RESULT_VIEWS,
+    RESULT_VIEW_TTL,
+    CommandResultView,
+)
 from .commands import (
     CommandError,
     DirectCommand,
@@ -30,21 +36,29 @@ from .commands import (
     DirectCommandRunner,
     load_direct_commands,
 )
-from .command_results import (
-    CommandResultView,
-    MAX_RESULT_VIEWS,
-    RESULT_VIEW_TTL,
-)
 from .config import Config, ConfigError
-from .formatting import harden_rich_markdown, split_markdown, split_rich_markdown, stream_segment
+from .diagnostics import (
+    agy_quota,
+    claude_auth,
+    cli_versions,
+    dsh_model,
+    pi_profile_model,
+    safe_label,
+    safe_preview,
+)
+from .formatting import (
+    harden_rich_markdown,
+    split_markdown,
+    split_rich_markdown,
+    stream_segment,
+)
 from .headless_backend import HeadlessBackend, HeadlessBackendError
 from .i18n import N_, join_items, set_language, tr
-from .models import clear_listing_cache, list_efforts, list_models
+from .models import clear_listing_cache, grok_default_model, list_efforts, list_models
 from .questions import QuestionCard, async_cards
 from .sessions import CliSession, SessionError, SessionManager
 from .telegram import TelegramClient, TelegramError
 from .usage import codex_usage, context_lines, quota_lines, usage_lines
-
 
 LOGGER = logging.getLogger("telegram-cli-gateway")
 MAX_PENDING_INPUTS_PER_SESSION = 20
@@ -118,6 +132,12 @@ HELP_TEXT = N_("""Remote CLI gateway
 /back                  Return to the previous session
 /sessions              List sessions
 /tasks                 Show running tasks and queues
+/health                Queue, delivery and storage health
+/versions              Installed CLI versions
+/outbox                Pending answers and receipt IDs
+/resend <receipt>      Send a saved answer without another CLI turn
+/dismiss <receipt>     Remove the saved answer
+/drain [session]       Continue a paused queue
 /tgstats               Show Telegram write and rate-limit stats
 /where                 Show the current session and directory
 /status                Show CLI status, context usage and account quota
@@ -125,10 +145,10 @@ HELP_TEXT = N_("""Remote CLI gateway
 /interrupt             Interrupt the current task
 /resume [session]      Continue the last interrupted task
 /cancel [session]      Give up the last interrupted task
-/compact               Compact the current session's context (Codex, Pi)
+/compact               Compact the current session's context (Codex, AGY, Pi)
 /clear                 Start a new conversation and clear the context
 /reload [current|all]  Reload the current session's CLI or all CLIs
-/stop [session-id|cli] Stop a session
+/stop [session-id|cli] Remove a session (asks to confirm)
 /rename [session] <name>  Rename a session
 /archive [session]     Archive a session
 /delete [session]      Delete a session (asks to confirm)
@@ -149,6 +169,13 @@ BOT_COMMANDS = (
     ("sessions", N_("List sessions")),
     ("tasks", N_("Show the task queue")),
     ("tgstats", N_("Show Telegram API stats")),
+    ("health", N_("Show queue, delivery and storage health")),
+    ("versions", N_("Show installed CLI versions")),
+    ("outbox", N_("Check pending answers")),
+    ("resend", N_("Resend a saved answer by receipt ID")),
+    ("dismiss", N_("Dismiss a saved answer by receipt ID")),
+    ("drain", N_("Continue a saved queue")),
+    ("send", N_("Send text to the current session")),
     ("where", N_("Show the current session")),
     ("status", N_("Show CLI status and quota")),
     ("context", N_("Show context usage")),
@@ -158,7 +185,7 @@ BOT_COMMANDS = (
     ("compact", N_("Compact the session context")),
     ("clear", N_("Start a new conversation")),
     ("reload", N_("Reload CLI backends")),
-    ("stop", N_("Stop a session")),
+    ("stop", N_("Confirm session removal")),
     ("rename", N_("Rename a session")),
     ("archive", N_("Archive a session")),
     ("delete", N_("Delete a session")),
@@ -168,7 +195,7 @@ BOT_COMMANDS = (
     ("help", N_("Show help")),
 )
 
-BUILTIN_COMMANDS = frozenset(name for name, _description in BOT_COMMANDS)
+BUILTIN_COMMANDS = frozenset(name for name, _description in BOT_COMMANDS) | {"start"}
 
 
 @dataclass
@@ -218,6 +245,9 @@ class TurnView:
     # later change must not relabel this card.
     model_label: str = ""
     effort_label: str = ""
+    delivery_key: str = ""
+    recovered_text: str = ""
+    explicit_delivery: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,6 +257,20 @@ class PendingInput:
     attachments: tuple[Attachment, ...] = ()
     bot_key: str = "default"
     user_id: int = 0
+    media: tuple[dict, ...] = ()
+    queued_at: float = field(default_factory=time.time, compare=False)
+
+    def saved(self) -> dict:
+        return {
+            "chat_id": self.chat_id, "text": self.text, "bot_key": self.bot_key,
+            "user_id": self.user_id, "media": list(self.media), "queued_at": self.queued_at,
+            "attachments": [dict(vars(a), path=str(a.path)) for a in self.attachments],
+        }
+
+    @classmethod
+    def restore(cls, record: dict) -> PendingInput:
+        files = tuple(Attachment(**dict(raw, path=Path(raw["path"]))) for raw in record["attachments"])
+        return cls(**dict(record, attachments=files, media=tuple(record.get("media", ()))))
 
 
 def _command_help_section(commands: tuple[DirectCommand, ...]) -> str:
@@ -301,7 +345,7 @@ class GatewayApp:
         self._lock_handle = None
         self._state_lock = threading.RLock()
         self._publish_lock = threading.RLock()
-        self._dispatch_lock = threading.Lock()
+        self._dispatch_lock = threading.RLock()
         self._backend_reload_lock = threading.RLock()
         self._bot_local = threading.local()
         self._codex_active_turns: dict[str, str] = {}
@@ -323,7 +367,19 @@ class GatewayApp:
         # turn ID, reply route and recovery record have all been registered.
         self._starting_events: dict[str, list[tuple[str, tuple[Any, ...]]]] = {}
         self._finished_turns: deque[tuple[str, str]] = deque(maxlen=1000)
-        self._queues: dict[str, deque[PendingInput]] = {}
+        self._queues = {
+            sid: deque(PendingInput.restore(item) for item in items)
+            for sid, items in self.sessions.pending_inputs().items() if items
+        }
+        self._receiving: dict[str, PendingInput] = {}
+        self._paused_queues = set(self._queues)
+        self._last_delivery_delay: int | None = None
+        self._last_pump = time.monotonic()
+        self._pump_errors = 0
+        self._offline_backends: set[str] = set()
+        self._entrance_locks = []
+        self._background_count = 0
+        self._waiting_bots: set[str] = set()
         self._session_states: dict[str, str] = {}
         self._interrupted_sessions: set[str] = set()
         self._last_completed_results: dict[str, str] = {}
@@ -377,8 +433,18 @@ class GatewayApp:
                     target(*args)
                 except Exception:
                     LOGGER.exception("background action %s failed", name)
+                finally:
+                    with self._state_lock:
+                        self._background_count -= 1
 
-        threading.Thread(target=run, name=name, daemon=True).start()
+        with self._state_lock:
+            self._background_count += 1
+        try:
+            threading.Thread(target=run, name=name, daemon=True).start()
+        except RuntimeError:
+            with self._state_lock:
+                self._background_count -= 1
+            raise
 
     def _current_session(self, chat_id: int, bot_key: str | None = None) -> CliSession | None:
         return self.sessions.current(chat_id, bot_key or self._active_bot_key())
@@ -389,29 +455,49 @@ class GatewayApp:
     def _effective_effort(self, session: CliSession) -> str | None:
         return session.effort or self.config.default_effort_for(session.cli)
 
+    def _native_settings(self, session: CliSession) -> tuple[str | None, str | None]:
+        if session.external_id and session.backend in {"codex-app-server", "agy-acp"}:
+            backend = self.codex if session.cli == "codex" else self.agy
+            settings = getattr(backend, "settings", None)
+            if settings:
+                result = settings(session.external_id)
+                if isinstance(result, tuple) and len(result) == 2:
+                    return safe_label(result[0]), safe_label(result[1])
+        return None, None
+
     def _model_display(self, session: CliSession) -> str:
         if session.model:
             return session.model
         configured = self.config.default_model_for(session.cli)
-        return tr("{value} (gateway default)", value=configured) if configured else tr("CLI default")
+        if configured:
+            return tr("{value} (gateway default)", value=configured)
+        native, _ = self._native_settings(session)
+        if native:
+            return tr("{value} (native session)", value=native)
+        last = safe_label((session.usage or {}).get("model"))
+        if last:
+            return tr("CLI default · last reported: {value}", value=last)
+        return tr("CLI default")
 
     def _effort_display(self, session: CliSession) -> str:
         if session.effort:
             return session.effort
         configured = self.config.default_effort_for(session.cli)
-        return tr("{value} (gateway default)", value=configured) if configured else tr("CLI default")
+        if configured:
+            return tr("{value} (gateway default)", value=configured)
+        return self._native_settings(session)[1] or tr("CLI default")
 
     def _model_header_label(self, session: CliSession) -> str:
         if session.model:
             return session.model
         configured = self.config.default_model_for(session.cli)
-        return f"{configured} (gateway default)" if configured else "CLI default"
+        return f"{configured} (gateway default)" if configured else self._native_settings(session)[0] or "CLI default"
 
     def _effort_header_label(self, session: CliSession) -> str:
         if session.effort:
             return session.effort
         configured = self.config.default_effort_for(session.cli)
-        return f"{configured} (gateway default)" if configured else "CLI default"
+        return f"{configured} (gateway default)" if configured else self._native_settings(session)[1] or "CLI default"
 
     def _switch_session(
         self, chat_id: int, session_id: str, bot_key: str | None = None
@@ -424,6 +510,19 @@ class GatewayApp:
             return self.sessions.back(chat_id, self._active_bot_key())
 
     def _acquire_singleton_lock(self) -> None:
+        # Separate releases can have different runtime directories and the same bots.
+        root = Path.home() / ".cache" / "telegram-cli-locks"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for _, token in self.config.telegram_bots:
+            handle = (root / hashlib.sha256(token.encode()).hexdigest()).open("a")
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                handle.close()
+                for held in self._entrance_locks:
+                    held.close()
+                raise RuntimeError("Another gateway already owns this Bot entrance") from exc
+            self._entrance_locks.append(handle)
         lock_path = self.config.runtime_dir / "gateway.lock"
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._lock_handle = lock_path.open("w", encoding="utf-8")
@@ -432,6 +531,8 @@ class GatewayApp:
         except BlockingIOError as exc:
             self._lock_handle.close()
             self._lock_handle = None
+            for held in self._entrance_locks:
+                held.close()
             raise RuntimeError("another telegram-cli-gateway process is already running") from exc
 
     def _send(self, chat_id: int, text: str, bot_key: str | None = None) -> None:
@@ -611,6 +712,35 @@ class GatewayApp:
                 ),
             )
             return
+        if command in {"outbox", "resend", "dismiss"}:
+            self._delivery_command(chat_id, command, raw_args.strip())
+            return
+        if command == "health":
+            self._run_in_background("gateway-health", self._health, chat_id)
+            return
+        if command == "versions":
+            self._run_in_background("cli-versions", lambda: self._send(chat_id, cli_versions(self.config)))
+            return
+        if command == "drain":
+            session = self.sessions.resolve(chat_id, raw_args) if raw_args.strip() else self._current_session(chat_id)
+            if not session:
+                self._send(chat_id, tr("Session expired"))
+                return
+            sid = session.session_id
+            with self._state_lock:
+                queue = self._queues.get(sid, ())
+                safe = (sid in self._paused_queues and queue and not self._session_is_busy_locked(session)
+                        and not self.sessions.get_in_flight(sid) and session.cli in self.config.enabled_clis
+                        and all(item.bot_key in self._telegrams and item.user_id in self.config.allowed_user_ids
+                                and item.chat_id == chat_id for item in queue))
+                if safe:
+                    self._paused_queues.remove(sid)
+                    self._turn_claims.add(sid)
+            if safe:
+                self._run_in_background("drain", self._start_next_queued, session)
+            else:
+                self._send(chat_id, tr("Queue unavailable. Check /tasks and resolve any /resume or /cancel first."))
+            return
         if command == "new":
             args = self._parse_args(chat_id, raw_args)
             if args is None:
@@ -684,12 +814,18 @@ class GatewayApp:
                 )
             return
         if command == "interrupt":
-            session = self._current_or_reply(chat_id)
+            session = self._current_session(chat_id)
+            if not session or not self.sessions.get_in_flight(session.session_id):
+                count = self.direct_commands.interrupt_chat(chat_id, self._active_bot_key())
+                if count:
+                    self._send(chat_id, tr("Interrupted {count} direct commands.", count=count))
+                    return
             if not session:
+                self._send(chat_id, tr("No task is running."))
                 return
             try:
-                interrupted = self._interrupt_session(session)
-            except (CodexBackendError, SessionError) as exc:
+                interrupted = self._interrupt_session_turn(session)
+            except (AgyBackendError, CodexBackendError, SessionError) as exc:
                 self._send(chat_id, tr("Could not interrupt: {error}", error=exc))
                 return
             self._send(
@@ -716,7 +852,7 @@ class GatewayApp:
                 self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."))
                 return
             self._send(chat_id, tr("Resuming {session}'s task…", session=session.label))
-            self._start_session_turn(chat_id, session, RESUME_PROMPT)
+            self._start_session_turn(chat_id, session, RESUME_PROMPT, resuming=True)
             return
         if command == "cancel":
             target = raw_args.strip()
@@ -741,7 +877,7 @@ class GatewayApp:
                 return
             try:
                 self._compact_session(chat_id, session)
-            except (CodexBackendError, HeadlessBackendError, SessionError) as exc:
+            except (AgyBackendError, CodexBackendError, HeadlessBackendError, SessionError) as exc:
                 self._send(chat_id, tr("Compaction failed: {error}", error=exc))
             return
         if command == "clear":
@@ -750,7 +886,7 @@ class GatewayApp:
                 return
             try:
                 self._clear_session(chat_id, session)
-            except (CodexBackendError, SessionError) as exc:
+            except (AgyBackendError, CodexBackendError, SessionError) as exc:
                 self._send(chat_id, tr("Could not clear: {error}", error=exc))
             return
         if command == "reload":
@@ -763,7 +899,7 @@ class GatewayApp:
                 return
             try:
                 result = self._reload_cli_backends(chat_id, target)
-            except (CodexBackendError, SessionError) as exc:
+            except (AgyBackendError, CodexBackendError, SessionError) as exc:
                 result = tr("Reload failed: {error}", error=exc)
             self._send(chat_id, result)
             return
@@ -772,6 +908,9 @@ class GatewayApp:
             if not session:
                 return
             if session.cli == "dsh":
+                if not raw_args.strip():
+                    self._run_in_background("dsh-model", self._send_session_diagnostics, chat_id, session, False)
+                    return
                 self._send(chat_id, tr("DSH model selection is owned by its native profile; this gateway cannot change it per session."))
                 return
             arg = raw_args.strip()
@@ -819,20 +958,6 @@ class GatewayApp:
             else:
                 self._send_effort_picker(chat_id, session)
             return
-        if command == "stop":
-            target = raw_args.strip()
-            session = self.sessions.resolve(chat_id, target) if target else self._current_session(chat_id)
-            if not session:
-                self._send(chat_id, tr("No session to stop was found."))
-                return
-            try:
-                self._retire_session(session, delete=True)
-            except (CodexBackendError, SessionError):
-                LOGGER.exception("could not interrupt %s before stopping", session.session_id)
-                self._send(chat_id, tr("Could not stop the session; its record was kept. Try again later."))
-                return
-            self._send(chat_id, tr("Stopped {session}.", session=session.session_id))
-            return
         if command == "rename":
             args = self._parse_args(chat_id, raw_args)
             if args is None:
@@ -859,7 +984,7 @@ class GatewayApp:
                 return
             self._archive_session(chat_id, session)
             return
-        if command == "delete":
+        if command in {"delete", "stop"}:
             target = raw_args.strip()
             session = self._session_for_management(chat_id, target)
             if not session:
@@ -880,6 +1005,45 @@ class GatewayApp:
             self._start_direct_command(chat_id, command, raw_args)
             return
         self._send(chat_id, tr("Unknown command. Use /help to see the available commands."))
+
+    def _health(self, chat: int) -> None:
+        pending = list(self.sessions.deliveries().values())
+        oldest = max((int(time.time() - v["created"]) for v in pending), default=0)
+        with self._state_lock:
+            queued = sum(len(q) for q in self._queues.values())
+            oldest_queue = max((int(time.time() - q[0].queued_at) for q in self._queues.values() if q), default=0)
+            paused = len(self._paused_queues)
+            downloads = len(self._receiving)
+            uploads = len(self._artifact_uploads)
+        files = total = 0
+        for path in (self.config.runtime_dir / "uploads").rglob("*"):
+            try:
+                if not path.is_symlink() and path.is_file():
+                    total += path.stat().st_size
+                    files += 1
+            except OSError:
+                continue
+        build = self.config.project_dir / "RELEASE_COMMIT"
+        try:
+            revision = build.read_text().strip()[:12]
+        except OSError:
+            revision = "dev"
+        receipts = len(self.sessions.receipts())
+        latency = f"{self._last_delivery_delay}s" if self._last_delivery_delay is not None else "—"
+        if self._offline_backends:
+            self._send(chat, tr("Offline: {names}. Retry with /reload all.", names=join_items(sorted(self._offline_backends))))
+        self._send(chat, tr(
+            "Gateway {revision} · {bots} bots · {tasks} execution records · dispatching {receipts}\n"
+            "Queued {queued} · oldest {oldest_queue}s · paused queues {paused} · downloads {downloads} · uploads {uploads}\n"
+            "Pending results {results} · oldest {age}s · latest completion to first send {latency}\n"
+            "Publisher last tick {tick}s ago · errors {errors}\n"
+            "Received files {files} · {size:.1f} MiB · limit {limit} MiB · auto-send {mode}",
+            revision=revision, receipts=receipts, oldest_queue=oldest_queue, latency=latency,
+            bots=len(self._telegrams), tasks=len(self.sessions.stale_in_flight()), queued=queued,
+            paused=paused, downloads=downloads, uploads=uploads, results=len(pending), age=oldest,
+            tick=int(time.monotonic() - self._last_pump), errors=self._pump_errors, files=files,
+            size=total / 1048576, limit=self.artifact_send_limit // 1048576, mode=self.config.auto_send_artifacts,
+        ))
 
     def _commands_view(self) -> str:
         if not self.commands:
@@ -951,7 +1115,8 @@ class GatewayApp:
             busy = self._session_is_busy(session)
             with self._state_lock:
                 queued = len(self._queues.get(session.session_id, ()))
-            if busy or queued:
+            recovery = self.sessions.get_in_flight(session.session_id)
+            if busy or queued or recovery:
                 found = True
                 lines.append(
                     tr(
@@ -959,6 +1124,10 @@ class GatewayApp:
                         session=session.label, id=session.session_id, status=self._session_status_text(session),
                     )
                 )
+                if session.session_id in self._paused_queues:
+                    lines.append(tr("Paused · /drain {id}", id=session.session_id))
+                if recovery and not busy:
+                    lines.append(tr("Check native history · /resume {id} or /cancel {id}", id=session.session_id))
                 if busy:
                     row = [{
                         "text": tr("Interrupt {session}", session=session.label),
@@ -975,18 +1144,24 @@ class GatewayApp:
                         "text": tr("Clear {count} queued for {session}", count=queued, session=session.label),
                         "callback_data": f"clearqueue:{session.session_id}",
                     }])
+        for run in self.direct_commands.running_for_chat(chat_id, self._active_bot_key()):
+            found = True
+            lines.append(tr("Running /{command}", command=run.command.command))
         text = "\n".join(lines) if found else tr("No tasks are running or queued.")
         return text, {"inline_keyboard": buttons}
 
     def _clear_queue(self, session_id: str) -> int:
         with self._state_lock:
             pending = self._queues.pop(session_id, None)
+            self._receiving.pop(session_id, None)
+            self._paused_queues.discard(session_id)
+            self.sessions.save_queue(session_id, [])
             return len(pending) if pending else 0
 
     def _archive_session(self, chat_id: int, session: CliSession) -> None:
         try:
             self._retire_session(session, delete=False)
-        except (CodexBackendError, SessionError):
+        except (AgyBackendError, CodexBackendError, SessionError):
             LOGGER.exception("could not interrupt %s before archiving", session.session_id)
             self._send(chat_id, tr("Could not archive the session; its record was kept. Try again later."))
             return
@@ -997,7 +1172,7 @@ class GatewayApp:
         # and clear waiting work before interruption can trigger its completion.
         with self._backend_reload_lock:
             self._clear_queue(session.session_id)
-            self._interrupt_session(session)
+            self._interrupt_session_turn(session)
             with self._publish_lock:
                 with self._state_lock:
                     if delete:
@@ -1024,7 +1199,9 @@ class GatewayApp:
         try:
             self.telegram.send_message(
                 chat_id,
-                tr("Permanently delete session {session} ({id})?", session=session.label, id=session.session_id),
+                tr("Delete {session} ({id})? This stops the task and clears {count} queued inputs.\nDirectory: {cwd}\nUse /interrupt to keep this session.",
+                   session=session.label, id=session.session_id,
+                   count=len(self._queues.get(session.session_id, ())), cwd=session.cwd),
                 reply_markup=markup,
             )
         except TelegramError:
@@ -1068,6 +1245,17 @@ class GatewayApp:
 
     def _send_session_diagnostics(self, chat_id: int, session: CliSession, full: bool) -> None:
         self._send(chat_id, self._session_diagnostics_text(session, full=full))
+
+    def _profile_model(self, session: CliSession) -> str | None:
+        if session.cli == "dsh":
+            return dsh_model(self.config.cli_commands["dsh"])
+        if self._effective_model(session):
+            return None
+        if session.cli == "grok":
+            return grok_default_model(self.config.cli_commands["grok"])
+        if session.cli == "pi":
+            return pi_profile_model(self.config.cli_commands["pi"])
+        return None
 
     def _session_diagnostics_text(self, session: CliSession, *, full: bool) -> str:
         session = self.sessions.get(session.session_id) or session
@@ -1128,6 +1316,12 @@ class GatewayApp:
                             "Current task model: {model} · reasoning effort: {effort}",
                             model=view.model_label, effort=view.effort_label,
                         ))
+        if model := self._profile_model(session):
+            lines.append(tr("Native profile model: {model}", model=model))
+        if full and session.cli == "claude":
+            lines.append(claude_auth(self.config.cli_commands["claude"]))
+        if not full:
+            lines.append(tr("Model: {model}", model=self._model_display(session)))
         lines.extend(context_lines(session.usage))
         if claude_context_unavailable:
             lines.append(tr("The native Claude context query is unavailable right now; showing saved data."))
@@ -1138,6 +1332,8 @@ class GatewayApp:
                     lines.extend(quota_lines(self.codex.read_rate_limits()))
                 except CodexBackendError:
                     lines.append(tr("Account quota: temporarily unavailable; try again later."))
+            elif session.cli == "agy":
+                lines.extend(agy_quota(self.config.cli_commands["agy"]))
             elif session.cli == "claude" and session.backend == "headless-json":
                 lines.extend(claude_quota or [tr("Account quota: Claude returned no quota data.")])
             else:
@@ -1275,7 +1471,7 @@ class GatewayApp:
             identity = session.label
             if session.display_name:
                 identity += f" ({session.session_id})"
-            lines.append(f"{marker} {identity} · {status}\n    {session.cwd}")
+            lines.append(f"{marker} {identity} · {status} · {self._model_display(session)}\n    {session.cwd}")
             if session.archived:
                 buttons.append([
                     {"text": tr("Restore {session}", session=session.label), "callback_data": f"restore:{session.session_id}"},
@@ -1306,11 +1502,16 @@ class GatewayApp:
 
     def _model_view(self, session: CliSession) -> tuple[str, dict[str, Any]]:
         models = list_models(session.cli, self.config.cli_commands[session.cli])
-        current = self._effective_model(session)
+        current = self._effective_model(session) or self._native_settings(session)[0]
         lines = [
             tr("{session} · current model: {model}", session=session.label, model=self._model_display(session)),
-            tr("Tap to switch (applies from the next task):"),
         ]
+        if profile := self._profile_model(session):
+            lines.append(tr("Native profile model: {model}", model=profile))
+        last = safe_label((session.usage or {}).get("model"))
+        if last and current and last != current:
+            lines.append(tr("Usage model: {model}", model=last))
+        lines.append(tr("Tap to switch (applies from the next task):"))
         buttons: list[list[dict[str, str]]] = []
         for model in models:
             marker = "✓ " if model == current else ""
@@ -1331,7 +1532,7 @@ class GatewayApp:
 
     def _effort_view(self, session: CliSession) -> tuple[str, dict[str, Any]]:
         efforts = list_efforts(session.cli)
-        current = self._effective_effort(session)
+        current = self._effective_effort(session) or self._native_settings(session)[1]
         lines = [
             tr("{session} · current reasoning effort: {effort}", session=session.label, effort=self._effort_display(session)),
             tr("Tap to switch (applies from the next task):"),
@@ -1425,7 +1626,7 @@ class GatewayApp:
                 LOGGER.exception("could not answer reload callback for chat %s", chat_id)
             try:
                 result = self._reload_cli_backends(chat_id, target)
-            except (CodexBackendError, SessionError) as exc:
+            except (AgyBackendError, CodexBackendError, SessionError) as exc:
                 result = tr("Reload failed: {error}", error=exc)
             try:
                 if isinstance(message_id, int):
@@ -1505,7 +1706,7 @@ class GatewayApp:
             else:
                 session_id, index = target, -1
             session = self.sessions.get(session_id)
-            if not session or session.chat_id != chat_id:
+            if not session or session.chat_id != chat_id or session.archived:
                 self.telegram.answer_callback_query(query_id, tr("Session expired"))
                 return
             if action == "modelclear":
@@ -1595,6 +1796,10 @@ class GatewayApp:
                 self._retire_session(session, delete=False)
                 notice = tr("Archived")
             elif action == "restore":
+                if session.archived and session.backend == "agy-acp" and session.external_id:
+                    self._run_in_background("restore-agy", self._restore_agy, session)
+                    self.telegram.answer_callback_query(query_id, tr("Restoring session…"))
+                    return
                 self.sessions.set_archived(session.session_id, False)
                 notice = tr("Restored")
                 include_archived = True
@@ -1626,11 +1831,21 @@ class GatewayApp:
                 self._surface_switched_session(session)
         except TelegramError:
             LOGGER.exception("could not update session keyboard for chat %s", chat_id)
-        except (CodexBackendError, SessionError) as exc:
+        except (AgyBackendError, CodexBackendError, SessionError) as exc:
             try:
                 self.telegram.answer_callback_query(query_id, str(exc))
             except TelegramError:
                 pass
+
+    def _restore_agy(self, session: CliSession) -> None:
+        try:
+            with self._backend_reload_lock:
+                self.agy.resume_session(session.external_id or "", session.cwd,
+                                        model=self._effective_model(session), effort=self._effective_effort(session))
+                self.sessions.set_archived(session.session_id, False)
+            self._send(session.chat_id, tr("Restored. Switch with /use {id}", id=session.session_id))
+        except (AgyBackendError, SessionError):
+            self._send(session.chat_id, tr("Could not resume AGY. The session remains archived."))
 
     def _send_artifact_file(self, chat_id: int, token: str, path: Path, action: str) -> None:
         try:
@@ -1658,7 +1873,8 @@ class GatewayApp:
     def _interrupt_session(self, session: CliSession) -> bool:
         if not self.sessions.get_in_flight(session.session_id):
             # With the session idle, /interrupt falls back to the direct command running in this chat.
-            self.direct_commands.interrupt_chat(session.chat_id, self._active_bot_key())
+            if self.direct_commands.interrupt_chat(session.chat_id, self._active_bot_key()):
+                return True
         return self._interrupt_session_turn(session)
 
     def _interrupt_session_turn(self, session: CliSession) -> bool:
@@ -1779,6 +1995,7 @@ class GatewayApp:
                     # leave a half-initialized app-server behind.
                     self.codex.close()
                     raise
+                self._offline_backends.discard("codex")
                 codex_sessions = [
                     session
                     for session in all_sessions
@@ -1815,6 +2032,7 @@ class GatewayApp:
                 except AgyBackendError:
                     self.agy.close()
                     raise
+                self._offline_backends.discard("agy")
                 agy_sessions = [
                     session
                     for session in all_sessions
@@ -2054,9 +2272,12 @@ class GatewayApp:
         with self._state_lock:
             self.sessions.clear_in_flight(session.session_id)
             self.sessions.clear_last_completed_messages(session.session_id)
+            for receipt, item in self.sessions.deliveries().items():
+                if item["session"] == session.session_id:
+                    self.sessions.delivered(receipt)
             self._last_completed_results.pop(session.session_id, None)
             self._session_states[session.session_id] = STATE_IDLE
-            self._queues.pop(session.session_id, None)
+            self._clear_queue(session.session_id)
             for key in list(self._turns):
                 if key[0] == session.session_id:
                     self._turns.pop(key, None)
@@ -2079,6 +2300,12 @@ class GatewayApp:
         bot_key = self._active_bot_key()
         if session.cli not in self.config.enabled_clis:
             self._send(chat_id, tr("{cli} is not enabled for this bot, so this session cannot continue.", cli=session.cli))
+            return
+        if self.sessions.get_in_flight(session.session_id) and not self._session_is_busy(session):
+            self._send(chat_id, tr("Check native history · /resume {id} or /cancel {id}", id=session.session_id))
+            return
+        if session.session_id in self._receiving or session.session_id in self._paused_queues:
+            self._start_session_turn(chat_id, session, text, attachments)
             return
         if session.backend == "codex-app-server" and session.external_id:
             with self._state_lock:
@@ -2364,7 +2591,11 @@ class GatewayApp:
             if len(queue_for_session) >= MAX_PENDING_INPUTS_PER_SESSION:
                 return None
             queue_for_session.append(pending)
+            self._save_queue(session.session_id)
             return len(queue_for_session)
+
+    def _save_queue(self, sid: str, starting: dict | None = None) -> None:
+        self.sessions.save_queue(sid, [item.saved() for item in self._queues.get(sid, ())], starting=starting)
 
     def _finish_turn(
         self,
@@ -2381,10 +2612,14 @@ class GatewayApp:
         """
         with self._state_lock:
             current_session = self.sessions.get(session.session_id)
+            if not drain_queue and self._queues.get(session.session_id):
+                self._paused_queues.add(session.session_id)
             has_next = bool(
                 drain_queue
                 and not self.stop_event.is_set()
                 and current_session and not current_session.archived
+                and session.session_id not in self._receiving
+                and session.session_id not in self._paused_queues
                 and self._queues.get(session.session_id)
             )
             if thread_id is not None:
@@ -2425,6 +2660,17 @@ class GatewayApp:
                 return
             session = refreshed
             queue_for_session = self._queues.get(session.session_id)
+            if session.session_id in self._receiving or session.session_id in self._paused_queues:
+                self._turn_claims.discard(session.session_id)
+                return
+            if queue_for_session and queue_for_session[0].media:
+                self._turn_claims.discard(session.session_id)
+                if self._codex_active_turns.get(session.external_id) == "starting":
+                    self._codex_active_turns.pop(session.external_id, None)
+                if self._agy_active_turns.get(session.external_id) == "starting":
+                    self._agy_active_turns.pop(session.external_id, None)
+                self._begin_download(session, queue_for_session[0])
+                return
             pending = queue_for_session.popleft() if queue_for_session else None
             if queue_for_session is not None and not queue_for_session:
                 self._queues.pop(session.session_id, None)
@@ -2434,6 +2680,9 @@ class GatewayApp:
                 else self._codex_active_turns
             )
             if pending:
+                self._save_queue(session.session_id, {
+                    "chat_id": pending.chat_id, "bot_key": pending.bot_key, "turn_id": "starting",
+                })
                 self._turn_claims.add(session.session_id)
                 self._drain_threads[session.session_id] = threading.get_ident()
                 if session.backend in {"codex-app-server", "agy-acp"} and session.external_id:
@@ -2459,12 +2708,14 @@ class GatewayApp:
         text: str,
         attachments: tuple[Attachment, ...] = (),
         bot_key: str | None = None,
+        *, resuming: bool = False,
     ) -> None:
         queued_notice: str | None = None
         with self._state_lock:
             draining = self._drain_threads.get(session.session_id) == threading.get_ident()
             if not draining:
-                if self._session_is_busy_locked(session):
+                if (self._session_is_busy_locked(session) or session.session_id in self._receiving
+                        or (session.session_id in self._paused_queues and not resuming)):
                     pending = PendingInput(
                         chat_id,
                         text,
@@ -2498,6 +2749,7 @@ class GatewayApp:
                     session,
                     session.external_id if session.backend in {"codex-app-server", "agy-acp"} else None,
                     "starting",
+                    drain_queue=False,
                 )
                 raise
 
@@ -2541,6 +2793,9 @@ class GatewayApp:
         start_error: Exception | None = None
         try:
             with self._state_lock:
+                self._save_queue(session.session_id, {
+                    "chat_id": chat_id, "turn_id": "starting", "bot_key": bot_key,
+                })
                 self._starting_events[session.session_id] = []
                 self._interrupted_sessions.discard(session.session_id)
             if session.backend == "codex-app-server" and session.external_id:
@@ -2574,6 +2829,9 @@ class GatewayApp:
                 )
                 with self._state_lock:
                     self._agy_active_turns[session.external_id] = turn_id
+                native_model, native_effort = self._native_settings(session)
+                model_label = native_model or model_label
+                effort_label = native_effort or effort_label
                 self.sessions.increment_turn_count(session.session_id)
                 self._register_turn(
                     session,
@@ -2599,6 +2857,9 @@ class GatewayApp:
                 )
             else:
                 raise SessionError(tr("Unsupported session backend: {backend}", backend=session.backend))
+            if session.cli == "codex" and not effective_model:
+                native = self._native_settings(session)
+                self._report_model(session, turn_id, native[0], effective_effort or native[1])
             self.sessions.set_in_flight(
                 session.session_id, session.chat_id, turn_id, bot_key
             )
@@ -2619,10 +2880,14 @@ class GatewayApp:
                             self._on_agy_event(*args)
                         else:
                             self._on_headless_event(*args)
-        if start_error is not None and not events:
+        if start_error is not None and self.sessions.get_in_flight(session.session_id) == "starting":
             ambiguous = isinstance(start_error, (CodexBackendError, AgyBackendError)) and start_error.ambiguous
+            if not ambiguous:
+                self.sessions.clear_in_flight(session.session_id, "starting")
             if ambiguous:
-                self.sessions.set_in_flight(session.session_id, chat_id, "starting", bot_key)
+                with self._state_lock:
+                    if self._queues.get(session.session_id):
+                        self._paused_queues.add(session.session_id)
                 self._set_session_state(session.session_id, STATE_INTERRUPTED)
                 self._send(chat_id, tr(
                     "The task start was not confirmed, so the queue is paused. Check the native "
@@ -2757,26 +3022,20 @@ class GatewayApp:
                 # Reasoning is not user-visible output. Do not retain or publish it.
                 pass
             elif kind == "command":
-                view.command = self._display_value(data)[:1000]
+                view.command = safe_preview(self._display_value(data))[:1000]
                 view.command_output = ""
                 view.notice = ""
             elif kind == "notice":
                 view.notice = self._display_value(data)[:2000]
             elif kind == "command_output":
-                view.command_output = (view.command_output + self._display_value(data))[-1200:]
+                view.command_output = safe_preview(view.command_output + self._display_value(data))[-1200:]
             elif kind == "completed":
                 view.status = "completed"
-                self.sessions.clear_in_flight(session.session_id, turn_id)
-                if view.turn_id != turn_id:
-                    self.sessions.clear_in_flight(session.session_id, view.turn_id)
                 self._interrupted_sessions.discard(session.session_id)
                 self._set_session_state(session.session_id, STATE_IDLE)
             elif kind == "error":
                 view.status = "failed"
                 view.error = self._display_value(data)[:2000]
-                self.sessions.clear_in_flight(session.session_id, turn_id)
-                if view.turn_id != turn_id:
-                    self.sessions.clear_in_flight(session.session_id, view.turn_id)
                 if session.session_id in self._interrupted_sessions:
                     # Interrupted by the user: not a failure, back to idle.
                     self._interrupted_sessions.discard(session.session_id)
@@ -2799,6 +3058,8 @@ class GatewayApp:
                     self._set_session_state(session.session_id, STATE_INTERRUPTED)
             view.dirty = True
             view.revision += 1
+            if kind in {"completed", "error"}:
+                self._store_final(view, turn_id)
             if kind in {"completed", "error", "interrupted"}:
                 self._finished_turns.append((session.session_id, turn_id))
             return True
@@ -2812,6 +3073,93 @@ class GatewayApp:
         except TypeError:
             return str(value)
 
+    def _store_final(self, view: TurnView, turn_id: str) -> None:
+        view.delivery_key = uuid.uuid4().hex[:12]
+        text, answer = self._render_turn(view, time.monotonic())
+        # Preserve only the final payload. The native CLI owns the transcript.
+        if len(text.encode()) > 512 * 1024:
+            text = tr("Answer exceeds recovery storage. Check native history for {id}.", id=view.session.session_id)
+            answer = ""
+        try:
+            expired = self.sessions.finish_with_delivery(view.delivery_key, {
+                "session": view.session.session_id, "chat": view.session.chat_id,
+                "turn": turn_id, "view_turn": view.turn_id, "bot": view.bot_key,
+                "status": view.status, "text": text, "answer_offset": text.rfind(answer) if answer else -1,
+                "answer_length": len(answer),
+                "ids": [] if self._sealing_progress(view) else self._view_card_ids(view),
+            })
+        except OSError:
+            # The state store remains dirty. Keep the view and retry the write before sending.
+            self._pump_errors += 1
+            LOGGER.exception("Cannot persist terminal state")
+            return
+        for item in expired:
+            if item["bot"] in self._telegrams and self._trusted_chat(item["chat"]):
+                self._run_in_background("delivery-expired", self._send, item["chat"],
+                    tr("Saved result expired for {id}. Check native history.", id=item["session"]), item["bot"])
+
+    def _restore_delivery(self, key: str, item: dict, *, explicit: bool = False) -> bool:
+        session = self.sessions.get(item["session"])
+        if not session or session.chat_id != item["chat"] or item["bot"] not in self._telegrams:
+            return False
+        view = TurnView(session, item["view_turn"], bot_key=item["bot"], status=item["status"],
+                        delivery_key=key, recovered_text=item["text"], explicit_delivery=explicit)
+        if item["answer_offset"] >= 0:
+            start = item["answer_offset"]
+            view.parts = [item["text"][start:start + item["answer_length"]]]
+        view.message_ids = list(item["ids"])
+        view.message_id = view.message_ids[0] if view.message_ids else None
+        self._turns[(session.session_id, view.turn_id)] = view
+        return True
+
+    def _delivery_command(self, chat: int, command: str, key: str) -> None:
+        bot = self._active_bot_key()
+        with self._state_lock:
+            records = {k: v for k, v in self.sessions.deliveries().items()
+                       if v["bot"] == bot and v["chat"] == chat}
+            active = {v.delivery_key for v in self._turns.values() if v.delivery_key
+                      and (self._is_view_current(v) or v.message_id)}
+            if command == "outbox":
+                rows = [tr("Pending answers · /resend ID or /dismiss ID")]
+                for token, item in records.items():
+                    state = tr("Sending") if token in active else tr("Check delivery")
+                    rows.append(f"{token} · {item['session']} · {state}")
+                message = "\n".join(rows) if records else tr("No pending answers.")
+            elif key not in records or key in active:
+                message = tr("Unknown receipt or delivery already active. Check /outbox.")
+            elif command == "dismiss":
+                item = records[key]
+                self._turns.pop((item["session"], item["view_turn"]), None)
+                self.sessions.delivered(key)
+                message = tr("Saved answer dismissed.")
+            elif self._restore_delivery(key, records[key], explicit=True):
+                message = tr("Resending the saved answer without running the CLI.")
+            else:
+                message = tr("Session expired")
+        self._send(chat, message)
+
+    def _trusted_chat(self, chat: int) -> bool:
+        return chat in self.config.allowed_user_ids or (chat < 0 and self.config.allow_groups)
+
+    def _recover_saved_work(self) -> None:
+        for bot, receipt in self.sessions.receipts().items():
+            if bot in self._telegrams and self._trusted_chat(receipt["chat_id"]):
+                self._send(receipt["chat_id"], tr("An input was interrupted during dispatch. Check /tasks and /outbox before repeating it."), bot)
+                self.sessions.acknowledge(bot)
+        for key, item in self.sessions.deliveries().items():
+            if item["bot"] not in self._telegrams or not self._trusted_chat(item["chat"]):
+                continue
+            if time.time() - item["created"] > 7 * 86400:
+                self.sessions.delivered(key)
+                self._send(item["chat"], tr("Saved result expired for {id}. Check native history.", id=item["session"]), item["bot"])
+            elif item["sending"] or not self._restore_delivery(key, item):
+                self._send(item["chat"], tr("Delivery uncertain for {id}. Check /outbox before resending.", id=key), item["bot"])
+        for sid in list(self._paused_queues):
+            queue = self._queues.get(sid)
+            if queue and queue[0].bot_key in self._telegrams and self._trusted_chat(queue[0].chat_id):
+                self._send(queue[0].chat_id, tr("Saved queue paused: {count}. Check /tasks, then /drain {id}.",
+                                               count=len(queue), id=sid), queue[0].bot_key)
+
     def _recover_interrupted_turns(self) -> None:
         """Handle tasks left in flight when the gateway starts.
 
@@ -2821,7 +3169,7 @@ class GatewayApp:
         the headless resume mode of the same session.
         """
         for session_id, chat_id, turn_id, bot_key in self.sessions.stale_in_flight_routes():
-            if bot_key not in self._telegrams:
+            if bot_key not in self._telegrams or not self._trusted_chat(chat_id):
                 LOGGER.warning("kept recovery record for %s: Bot entrance %s is not configured", session_id, bot_key)
                 continue
             session = self.sessions.get(session_id)
@@ -2837,7 +3185,10 @@ class GatewayApp:
             if session and session.cli == "dsh" and not session.external_id:
                 self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."), bot_key)
                 continue
-            if self.config.auto_resume and session and not resume_failed:
+            if turn_id == "starting" or session and session.cli in self._offline_backends:
+                self._send(chat_id, tr("Start unconfirmed for {id}. Check the native session before /resume or /cancel.", id=session_id), bot_key)
+                continue
+            if self.config.auto_resume and session and not resume_failed and session_id not in self._paused_queues:
                 with self._bot_scope(bot_key):
                     self._send(
                         chat_id,
@@ -2859,6 +3210,22 @@ class GatewayApp:
                         ),
                     )
 
+    def _report_model(self, session: CliSession, turn_id: str | None, model: Any, effort: Any = None) -> None:
+        model = safe_label(model)
+        if not model or not turn_id:
+            return
+        with self._state_lock:
+            view = self._turns.get((session.session_id, turn_id))
+            if not view or view.status != "running":
+                return
+            view.model_label = model
+            if safe_label(effort):
+                view.effort_label = effort
+            view.dirty = True
+            view.revision += 1
+            if session.cli == "codex":
+                self.sessions.update_usage(session.session_id, session.external_id, {"model": model}, deferred=True)
+
     def _on_headless_event(self, session_id: str, turn_id: str, kind: str, data: Any) -> None:
         with self._state_lock:
             if session_id in self._starting_events:
@@ -2874,6 +3241,8 @@ class GatewayApp:
                 return
             if kind == "usage":
                 if isinstance(data, dict):
+                    if data.get("external_id") == session.external_id:
+                        self._report_model(session, turn_id, data.get("model"))
                     self.sessions.update_usage(
                         session_id, data.get("external_id"), data, deferred=True
                     )
@@ -2894,6 +3263,7 @@ class GatewayApp:
             return
         if kind == "usage":
             if isinstance(data, dict):
+                self._report_model(session, turn_id, data.get("model"))
                 self.sessions.update_usage(
                     session.session_id, external_id, data, deferred=True
                 )
@@ -2981,6 +3351,19 @@ class GatewayApp:
         session = self.sessions.find_by_external_id(thread_id)
         if not session:
             return
+        if method in {"thread/settings/updated", "model/rerouted"}:
+            with self._state_lock:
+                if session.session_id in self._starting_events:
+                    self._starting_events[session.session_id].append(("codex", (method, params)))
+                    return
+        if method == "thread/settings/updated":
+            self.codex.record_settings(thread_id, params.get("threadSettings"))
+            model, effort = self._native_settings(session)
+            self._report_model(session, self._codex_active_turns.get(thread_id), model, effort)
+            return
+        if method == "model/rerouted":
+            self._report_model(session, params.get("turnId"), params.get("toModel"))
+            return
         if method == "thread/tokenUsage/updated":
             usage = codex_usage(params.get("tokenUsage"))
             if usage:
@@ -3013,7 +3396,11 @@ class GatewayApp:
                     if bot_key is not None:
                         self._codex_compaction_turns[(session.session_id, turn_id)] = bot_key
                 if bot_key is None:
-                    view = self._register_turn(session, turn_id)
+                    route = self.sessions.unfinished_route(session.session_id)
+                    if route and route not in self._telegrams:
+                        LOGGER.warning("Original Bot unavailable for late Codex notification")
+                        return
+                    view = self._register_turn(session, turn_id, route)
                     # Also covers an accepted turn whose start response was lost.
                     if self.sessions.get_in_flight(session.session_id) != turn_id:
                         self.sessions.set_in_flight(session.session_id, session.chat_id, turn_id, view.bot_key)
@@ -3184,6 +3571,8 @@ class GatewayApp:
         self, view: TurnView, now: float, background: bool = False,
         *, record_text: str | None = None,
     ) -> tuple[str, str]:
+        if view.recovered_text:
+            return view.recovered_text, self._turn_answer(view)
         elapsed = max(0, int(now - view.started_at))
         label = tr({
             "running": N_("Running"),
@@ -3279,6 +3668,8 @@ class GatewayApp:
                 view.stale_message_ids.append(message_id)
         view.message_ids = published
         view.message_id = published[0]
+        if view.delivery_key and not self._sealing_progress(view):
+            self.sessions.delivery_progress(view.delivery_key, published, sending=True)
         for message_id in published:
             self.sessions.bind_message(
                 view.session.chat_id,
@@ -3553,10 +3944,29 @@ class GatewayApp:
         view.published = True
 
     def _is_view_current(self, view: TurnView) -> bool:
+        if view.explicit_delivery:
+            return True
         current = self.sessions.current(view.session.chat_id, view.bot_key)
         return bool(current and current.session_id == view.session.session_id)
 
-    def _publish_final_turn(
+    def _sealing_progress(self, view: TurnView) -> bool:
+        return not view.progress_closed and self._turn_has_phases(view)
+
+    def _publish_final_turn(self, view: TurnView, rendered: str, *args: Any, **kwargs: Any) -> bool:
+        if view.delivery_key:
+            ids = [] if self._sealing_progress(view) else self._view_card_ids(view)
+            delay = self.sessions.delivery_progress(view.delivery_key, ids, sending=True)
+            if delay is not None:
+                self._last_delivery_delay = delay
+        try:
+            return self._send_final(view, rendered, *args, **kwargs)
+        except TelegramError as exc:
+            if view.delivery_key and not exc.uncertain:
+                ids = [] if self._sealing_progress(view) else self._view_card_ids(view)
+                self.sessions.delivery_progress(view.delivery_key, ids, sending=False)
+            raise
+
+    def _send_final(
         self,
         view: TurnView,
         rendered: str,
@@ -4132,144 +4542,169 @@ class GatewayApp:
 
     def _status_loop(self) -> None:
         while not self.stop_event.wait(0.5):
-            now = time.monotonic()
-            self._pump_direct_commands(now)
+            self._last_pump = time.monotonic()
+            try:
+                self.sessions.flush()
+                self._publish_updates()
+                self._maintenance_ready()
+            except Exception:
+                self._pump_errors += 1
+                LOGGER.exception("Publisher error; preserving pending answers")
+                self.stop_event.wait(2)
+
+    def _publish_updates(self) -> None:
+        now = time.monotonic()
+        self._pump_direct_commands(now)
+        with self._state_lock:
+            views = list(self._turns.values())
+        for view in views:
+            if view.questions:
+                with self._publish_lock:
+                    self._sync_question_cards(view, now)
+            action: str | None = None
+            published_status: str | None = None
+            rendered: str | None = None
+            finished = False
             with self._state_lock:
-                views = list(self._turns.values())
-            for view in views:
-                if view.questions:
-                    with self._publish_lock:
-                        self._sync_question_cards(view, now)
-                action: str | None = None
-                published_status: str | None = None
-                rendered: str | None = None
-                finished = False
-                with self._state_lock:
-                    if now < view.next_publish_at:
-                        continue
-                    is_current = self._is_view_current(view)
-                    if is_current and view.steer_notices:
-                        action = "steer_notice"
-                    elif view.status == "running":
-                        if is_current and not view.live:
-                            action = "pin"
-                        elif not is_current and view.live:
-                            action = "background"
-                        elif not is_current:
-                            # Frozen in the background: no periodic refresh until the final
-                            # state or a switch back.
-                            continue
+                if now < view.next_publish_at:
+                    continue
+                is_current = self._is_view_current(view)
+                if is_current and view.steer_notices:
+                    action = "steer_notice"
+                elif view.status == "running":
+                    if is_current and not view.live:
+                        action = "pin"
+                    elif not is_current and view.live:
+                        action = "background"
                     elif not is_current:
-                        # A background final state never posts or auto-sends at the bottom of the chat.
-                        if view.message_id is not None and view.message_id > 0:
-                            action = "background_final"
-                            published_status = view.status
-                            rendered, _answer = self._render_turn(view, now)
-                        else:
-                            continue
-                    if action is None:
-                        # Coalesce meaningful progress; elapsed time alone does not
-                        # justify another Telegram edit and can trigger flood control.
-                        should_update = (
-                            not view.published
-                            or view.status != "running"
-                            or (
-                                view.dirty
-                                and now - view.last_edit >= self.config.stream_update_interval
-                            )
-                        )
-                        if not should_update:
-                            continue
+                        # Frozen in the background: no periodic refresh until the final
+                        # state or a switch back.
+                        continue
+                elif not is_current:
+                    # A background final state never posts or auto-sends at the bottom of the chat.
+                    if view.message_id is not None and view.message_id > 0:
+                        action = "background_final"
                         published_status = view.status
                         rendered, _answer = self._render_turn(view, now)
-                    published_revision = view.revision
-                try:
-                    with self._publish_lock:
-                        with self._state_lock:
-                            if self._turns.get((view.session.session_id, view.turn_id)) is not view:
-                                continue
-                            if self._is_view_current(view) != is_current:
-                                continue
-                        if action == "steer_notice":
-                            self._publish_steer_notice(view)
-                        elif action == "pin":
-                            if not self._pin_turn(view, now):
-                                continue
-                        elif action == "background":
-                            self._background_turn(view, now)
-                        elif action == "background_final":
-                            if not self._publish_final_turn(
-                                view,
-                                rendered or "",
-                                with_artifacts=published_status != "interrupted",
-                                allow_split=False,
-                                allow_new_messages=False,
-                                auto_send=False,
-                            ):
-                                continue
-                        elif published_status == "running":
-                            self._publish_running_turn(view, rendered)
-                        else:
-                            self._publish_final_turn(
-                                view,
-                                rendered,
-                                with_artifacts=published_status != "interrupted",
-                                auto_send=False,
-                            )
-                except TelegramError as exc:
-                    delay = self._schedule_publish_retry(view, exc, now)
-                    LOGGER.warning(
-                        "could not update Telegram message for %s; retrying in %.1fs: %s",
-                        view.session.session_id,
-                        delay,
-                        exc,
-                    )
-                    continue
-                with self._state_lock:
-                    view.last_edit = now
-                    view.publish_failures = 0
-                    view.next_publish_at = 0.0
-                    if action == "steer_notice":
+                    else:
                         continue
-                    if action is None and view.status != published_status:
-                        # A terminal event arrived while Telegram was publishing the
-                        # running snapshot. Keep the view so the next pass replaces
-                        # that stale message with the terminal status.
-                        view.dirty = True
-                        continue
-                    if view.revision != published_revision:
-                        # Output or an accepted steer arrived during the network
-                        # call. Preserve it for the next publication, including
-                        # acknowledgements racing with a terminal answer.
-                        view.dirty = True
-                        continue
-                    finished = (
-                        published_status is not None
-                        and published_status != "running"
-                        and action in {None, "background_final"}
-                    )
-                    if (
-                        finished
-                        and published_status == "completed"
-                        and view.message_id is not None
-                        and view.message_id > 0
-                    ):
-                        # Save the pointer before removing the view so a concurrent
-                        # session switch cannot briefly copy the previous result.
-                        self.sessions.set_last_completed_message(
-                            view.session.session_id, view.message_id, view.bot_key
+                if action is None:
+                    # Coalesce meaningful progress; elapsed time alone does not
+                    # justify another Telegram edit and can trigger flood control.
+                    should_update = (
+                        not view.published
+                        or view.status != "running"
+                        or (
+                            view.dirty
+                            and now - view.last_edit >= self.config.stream_update_interval
                         )
-                        if rendered is not None:
-                            self._last_completed_results[view.session.session_id] = rendered
-                    view.dirty = False
-                    if finished:
+                    )
+                    if not should_update:
+                        continue
+                    published_status = view.status
+                    rendered, _answer = self._render_turn(view, now)
+                published_revision = view.revision
+            try:
+                with self._publish_lock:
+                    with self._state_lock:
+                        if self._turns.get((view.session.session_id, view.turn_id)) is not view:
+                            continue
+                        if self._is_view_current(view) != is_current:
+                            continue
+                    if action == "steer_notice":
+                        self._publish_steer_notice(view)
+                    elif action == "pin":
+                        if not self._pin_turn(view, now):
+                            continue
+                    elif action == "background":
+                        self._background_turn(view, now)
+                    elif action == "background_final":
+                        if not self._publish_final_turn(
+                            view,
+                            rendered or "",
+                            with_artifacts=published_status != "interrupted",
+                            allow_split=False,
+                            allow_new_messages=False,
+                            auto_send=False,
+                        ):
+                            continue
+                    elif published_status == "running":
+                        self._publish_running_turn(view, rendered)
+                    else:
+                        self._publish_final_turn(
+                            view,
+                            rendered,
+                            with_artifacts=published_status != "interrupted",
+                            auto_send=False,
+                        )
+            except TelegramError as exc:
+                if view.delivery_key and exc.uncertain and published_status in {"completed", "failed"}:
+                    with self._state_lock:
                         self._turns.pop((view.session.session_id, view.turn_id), None)
+                    self._send(view.session.chat_id, tr("Delivery uncertain for {id}. Check /outbox before resending.",
+                                                        id=view.delivery_key), view.bot_key)
+                    continue
+                delay = self._schedule_publish_retry(view, exc, now)
+                LOGGER.warning(
+                    "could not update Telegram message for %s; retrying in %.1fs: %s",
+                    view.session.session_id,
+                    delay,
+                    exc,
+                )
+                continue
+            with self._state_lock:
+                view.last_edit = now
+                view.publish_failures = 0
+                view.next_publish_at = 0.0
+                if action == "steer_notice":
+                    continue
+                if action is None and view.status != published_status:
+                    # A terminal event arrived while Telegram was publishing the
+                    # running snapshot. Keep the view so the next pass replaces
+                    # that stale message with the terminal status.
+                    view.dirty = True
+                    continue
+                if view.revision != published_revision:
+                    # Output or an accepted steer arrived during the network
+                    # call. Preserve it for the next publication, including
+                    # acknowledgements racing with a terminal answer.
+                    view.dirty = True
+                    continue
+                finished = (
+                    published_status is not None
+                    and published_status != "running"
+                    and action in {None, "background_final"}
+                )
+                if (
+                    finished
+                    and published_status == "completed"
+                    and not view.explicit_delivery
+                    and view.message_id is not None
+                    and view.message_id > 0
+                ):
+                    # Save the pointer before removing the view so a concurrent
+                    # session switch cannot briefly copy the previous result.
+                    self.sessions.set_last_completed_message(
+                        view.session.session_id, view.message_id, view.bot_key
+                    )
+                    if rendered is not None:
+                        self._last_completed_results[view.session.session_id] = rendered
+                view.dirty = False
                 if finished:
-                    if action is None:
-                        # Uploads can take seconds; session switches and steering must
-                        # not wait for them behind the publish lock.
-                        self._auto_send_artifacts(view)
-                    self._resolve_stale(view)
+                    if view.delivery_key:
+                        if action == "background_final" and rendered and len(split_markdown(rendered)) > 1:
+                            # A background edit has room for only one card. Keep overflow recoverable.
+                            self.sessions.delivery_progress(view.delivery_key, self._view_card_ids(view), sending=True)
+                        else:
+                            self.sessions.delivered(view.delivery_key)
+                    self._turns.pop((view.session.session_id, view.turn_id), None)
+            if finished:
+                if action is None:
+                    # Uploads can take seconds; session switches and steering must
+                    # not wait for them behind the publish lock.
+                    if view.artifacts and not view.recovered_text:
+                        self._run_in_background("auto-send", self._auto_send_artifacts, view)
+                self._resolve_stale(view)
 
     @staticmethod
     def _schedule_publish_retry(view: TurnView, error: TelegramError, now: float) -> float:
@@ -4285,6 +4720,61 @@ class GatewayApp:
     def _safe_upload_name(self, name: str) -> str:
         cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).name).strip("._")
         return cleaned[:120] or "upload.bin"
+
+    def _begin_download(self, session: CliSession, pending: PendingInput) -> None:
+        self._receiving[session.session_id] = pending
+        with self._bot_scope(pending.bot_key, pending.user_id):
+            self._run_in_background("receive-file", self._receive_files, session, pending)
+
+    def _receive_files(self, session: CliSession, pending: PendingInput) -> None:
+        sid = session.session_id
+        files = []
+        failure = ""
+        try:
+            for item in pending.media:
+                if self._receiving.get(sid) is not pending:
+                    return
+                file = self._download_attachment(item, session)
+                if not file:
+                    failure = tr("Could not recognize this attachment.")
+                    break
+                files.append(file)
+        except (TelegramError, OSError, ValueError, KeyError) as exc:
+            failure = tr("Could not receive the file: {error}", error=exc)
+        # Rejoin dispatch only after I/O. The first queue slot reserves message order.
+        with self._dispatch_lock:
+            with self._state_lock:
+                queue = self._queues.get(sid)
+                if self._receiving.get(sid) is not pending or not queue or queue[0] is not pending:
+                    return
+                self._receiving.pop(sid)
+                current = self.sessions.get(sid)
+                if not current or current.archived or current.external_id != session.external_id:
+                    self._clear_queue(sid)
+                    return
+                if failure:
+                    queue.popleft()
+                    if queue:
+                        self._paused_queues.add(sid)
+                    else:
+                        self._queues.pop(sid)
+                    self._save_queue(sid)
+                elif sid in self._paused_queues or len(queue) > 1 or self._session_is_busy_locked(current):
+                    queue[0] = replace(pending, attachments=tuple(files), media=())
+                    self._save_queue(sid)
+                    if sid in self._paused_queues or self._session_is_busy_locked(current):
+                        return
+                else:
+                    # Keep the disk reservation until the starting marker replaces it.
+                    self._queues.pop(sid)
+            if failure:
+                self._send(pending.chat_id, failure)
+                if queue:
+                    self._send(pending.chat_id, tr("Paused · /drain {id}", id=sid))
+            elif len(queue) > 1:
+                self._start_next_queued(current)
+            else:
+                self._send_to_session(pending.chat_id, current, pending.text, tuple(files))
 
     def _download_attachment(self, message: dict[str, Any], session: CliSession) -> Attachment | None:
         file_id: str | None = None
@@ -4333,6 +4823,9 @@ class GatewayApp:
 
     def _prepare_sessions(self) -> None:
         for session in self.sessions.all_sessions():
+            if session.cli in self._offline_backends:
+                self._set_session_state(session.session_id, STATE_FAILED)
+                continue
             if session.cli not in self.config.enabled_clis:
                 continue
             if (
@@ -4650,6 +5143,11 @@ class GatewayApp:
             routed_session = self.sessions.session_for_message(
                 chat_id, replied_id, self._active_bot_key()
             )
+            was_card = self.sessions.has_message_route(chat_id, replied_id, self._active_bot_key())
+            author = replied.get("from") if isinstance(replied.get("from"), dict) else {}
+            own_card = author.get("is_bot") and str(author.get("id")) == dict(
+                self.config.telegram_bots
+            )[self._active_bot_key()].partition(":")[0]
             if routed_session and self.sessions.is_alive(routed_session):
                 try:
                     self._switch_session(chat_id, routed_session.session_id)
@@ -4657,6 +5155,10 @@ class GatewayApp:
                     routed_session = None
             else:
                 routed_session = None
+            if not routed_session and (was_card or own_card or self.sessions.is_retired_message(
+                    chat_id, replied_id, self._active_bot_key())):
+                self._send(chat_id, tr("That reply target expired. Select a session with /use and send again."))
+                return
         text = message.get("text")
         if isinstance(text, str) and text.strip():
             text = text.strip()
@@ -4670,44 +5172,35 @@ class GatewayApp:
                 else:
                     self._send_to_current(chat_id, text)
             return
-        media_items = message.get("media")
-        if isinstance(media_items, list) and media_items:
+        media = message.get("media")
+        album = isinstance(media, list) and bool(media)
+        if album or _file_field(message) or isinstance(message.get("photo"), list):
             session = routed_session or self._current_or_reply(chat_id)
             if not session:
                 return
-            attachments: list[Attachment] = []
-            for item in media_items:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    attachment = self._download_attachment(item, session)
-                except TelegramError as exc:
-                    self._send(chat_id, tr("Could not receive the file: {error}", error=exc))
+            if self.sessions.get_in_flight(session.session_id) and not self._session_is_busy(session):
+                self._send(chat_id, tr("Check native history · /resume {id} or /cancel {id}", id=session.session_id))
+                return
+            items = []
+            for item in media if album else [message]:
+                if isinstance(item, dict):
+                    items.append({k: item[k] for k in (*TELEGRAM_FILE_FIELDS, "photo") if k in item})
+            caption = message.get("caption")
+            prompt = caption.strip() if isinstance(caption, str) else ""
+            prompt = prompt or ("Please review and handle these attachments." if album
+                                else "Please review and handle this attachment.")
+            pending = PendingInput(chat_id, prompt, (), self._active_bot_key(), user_id, tuple(items))
+            with self._state_lock:
+                position = self._enqueue(session, pending) if items else None
+                if position == 1 and session.session_id not in self._paused_queues:
+                    self._begin_download(session, pending)
                     return
-                if attachment:
-                    attachments.append(attachment)
-            if not attachments:
+            if position:
+                self._send(chat_id, tr("{session} is running; queued as #{position}.", session=session.label, position=position))
+            elif not items:
                 self._send(chat_id, tr("Could not recognize this attachment."))
-                return
-            caption = message.get("caption")
-            prompt = caption.strip() if isinstance(caption, str) and caption.strip() else "Please review and handle these attachments."
-            self._send_to_session(chat_id, session, prompt, tuple(attachments))
-            return
-        if _file_field(message) or isinstance(message.get("photo"), list):
-            session = routed_session or self._current_or_reply(chat_id)
-            if not session:
-                return
-            try:
-                attachment = self._download_attachment(message, session)
-            except TelegramError as exc:
-                self._send(chat_id, tr("Could not receive the file: {error}", error=exc))
-                return
-            if not attachment:
-                self._send(chat_id, tr("Could not recognize this attachment."))
-                return
-            caption = message.get("caption")
-            prompt = caption.strip() if isinstance(caption, str) and caption.strip() else "Please review and handle this attachment."
-            self._send_to_session(chat_id, session, prompt, (attachment,))
+            else:
+                self._send(chat_id, tr("{session}'s queue is full (at most {limit}).", session=session.label, limit=MAX_PENDING_INPUTS_PER_SESSION))
             return
         self._send(chat_id, tr(
             "Text and files of every kind (images, audio, video, voice and more) are supported; "
@@ -4734,11 +5227,50 @@ class GatewayApp:
             for command in sorted(self.commands.values(), key=lambda item: item.command)
         )
 
+    def _warn_receipt(self, bot_key: str) -> None:
+        receipt = self.sessions.receipts().get(bot_key)
+        if receipt:
+            self._send(receipt["chat_id"], tr("An input was interrupted during dispatch. Check /tasks and /outbox before repeating it."), bot_key)
+
+    def _maintenance_requested(self) -> bool:
+        request = self.config.runtime_dir / "pause-polling"
+        try:
+            pid, deadline = request.read_text().split()
+            return int(pid) == os.getpid() and float(deadline) > time.time()
+        except (OSError, ValueError):
+            return False
+
+    def _pause_if_requested(self, bot: str) -> None:
+        if not self._maintenance_requested():
+            return
+        with self._state_lock:
+            self._waiting_bots.add(bot)
+        try:
+            while self._maintenance_requested() and not self.stop_event.wait(0.5):
+                pass
+        finally:
+            with self._state_lock:
+                self._waiting_bots.discard(bot)
+
+    def _maintenance_ready(self) -> None:
+        with self._state_lock:
+            if not self._waiting_bots:
+                return
+            idle = (self._waiting_bots == set(self._telegrams) and not self._background_count
+                    and not self._queues and not self._turns and not self._turn_claims
+                    and not self._pending_codex_compactions and not self._codex_compaction_turns
+                    and not self.direct_commands.runs())
+        if idle:
+            (self.config.runtime_dir / "polling-paused").write_text(str(os.getpid()))
+
     def _poll_bot(self, bot_key: str) -> None:
         telegram = self._telegram(bot_key)
         offset = self.sessions.get_telegram_offset(bot_key)
         while not self.stop_event.is_set():
             try:
+                self._pause_if_requested(bot_key)
+                if self.stop_event.is_set():
+                    break
                 updates = telegram.get_updates(offset, self.config.poll_timeout)
                 batch = self._coalesce_updates(
                     self._await_text_fragments(telegram, offset, updates)
@@ -4746,9 +5278,23 @@ class GatewayApp:
                 for update in self._coalesce_text_fragments(batch):
                     update_id = update.get("update_id")
                     if isinstance(update_id, int):
+                        if offset is not None and update_id < offset:
+                            continue
+                        event = update.get("callback_query") or update.get("message") or {}
+                        msg = event.get("message", event)
+                        sender = (event.get("from") or {}).get("id")
+                        chat = msg.get("chat") or {}
+                        trusted = (sender in self.config.allowed_user_ids
+                                   and (chat.get("type") == "private" or self.config.allow_groups))
+                        self.sessions.receipt(bot_key, update_id + 1, chat.get("id") if trusted else None)
                         offset = update_id + 1
-                        self.sessions.set_telegram_offset(offset, bot_key)
-                    self._dispatch_update(bot_key, update)
+                    try:
+                        self._dispatch_update(bot_key, update)
+                    except Exception:
+                        self._warn_receipt(bot_key)
+                        raise
+                    else:
+                        self.sessions.acknowledge(bot_key)
             except TelegramError as exc:
                 LOGGER.error("Telegram bot %s: %s", bot_key, exc)
                 delay = max(1.0, exc.retry_after or 3.0)
@@ -4762,11 +5308,15 @@ class GatewayApp:
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
         try:
-            if "codex" in self.config.enabled_clis:
-                self.codex.start()
-            if "agy" in self.config.enabled_clis:
-                self.agy.start()
+            for name, backend in (("codex", self.codex), ("agy", self.agy)):
+                if name in self.config.enabled_clis:
+                    try:
+                        backend.start()
+                    except (CodexBackendError, AgyBackendError, OSError):
+                        self._offline_backends.add(name)
+                        LOGGER.warning("Unable to initialize %s; other CLIs remain available", name)
             self._prepare_sessions()
+            self._recover_saved_work()
             self._recover_interrupted_turns()
             for bot_key, telegram in self._telegrams.items():
                 try:
@@ -4795,6 +5345,10 @@ class GatewayApp:
             ]
             for thread in poll_threads:
                 thread.start()
+            try:
+                (self.config.runtime_dir / "pollers-ready").write_text(str(os.getpid()))
+            except OSError:
+                LOGGER.warning("Could not record poller readiness")
             LOGGER.info(
                 "gateway started; bots=%d allowed users=%d",
                 len(self._telegrams),
@@ -4816,6 +5370,8 @@ class GatewayApp:
                 LOGGER.exception("could not write gateway state on shutdown")
             for telegram in self._telegrams.values():
                 telegram.flush_metrics()
+            for handle in self._entrance_locks:
+                handle.close()
             if self._lock_handle is not None:
                 self._lock_handle.close()
                 self._lock_handle = None

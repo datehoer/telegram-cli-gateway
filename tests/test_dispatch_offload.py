@@ -229,6 +229,7 @@ class OffDispatchTests(unittest.TestCase):
 
         self.app.stop_event = StopAfterOneIteration()  # type: ignore[assignment]
         self.app._status_loop()
+        self.wait_until(lambda: bool(view.auto_sent))
         self.assertEqual(lock_free, [True])
         self.assertEqual(view.auto_sent, [str(image)])
 

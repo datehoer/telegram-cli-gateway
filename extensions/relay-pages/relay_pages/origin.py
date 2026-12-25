@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-CLI_NAMES = {"claude": "Claude", "codex": "Codex", "grok": "Grok", "pi": "Pi"}
+CLI_NAMES = {"claude": "Claude", "codex": "Codex", "grok": "Grok", "pi": "Pi", "agy": "AGY", "dsh": "DSH"}
 SESSION_FLAGS = ("--resume", "--session-id", "--session")
 
 
@@ -38,6 +38,8 @@ def _identify(argv: list[str]) -> tuple[str | None, str | None]:
     if not argv:
         return None, None
     program = Path(argv[0]).name
+    if program == "node" and len(argv) > 1 and argv[1].endswith("/@deepseek-ai/dsh/lib/bin.js"):
+        return "dsh", next((argv[i+1] for i, arg in enumerate(argv[:-1]) if arg == "--session-id"), None)
     if program in {"node", "bun", "deno", "python", "python3"} and len(argv) > 1:
         program = Path(argv[1]).name
     cli = program if program in CLI_NAMES else None
@@ -71,8 +73,8 @@ def detect(gateway_dir: Path, pid: int | None = None) -> tuple[str | None, str |
         session_id = next(
             (sid for sid, item in sessions.items() if item.get("external_id") == native_id), None
         )
-    elif cli == "codex":
-        running = [sid for sid in in_flight if (sessions.get(sid) or {}).get("cli") == "codex"]
+    elif cli in {"codex", "agy", "dsh"}:
+        running = [sid for sid in in_flight if (sessions.get(sid) or {}).get("cli") == cli]
         session_id = running[0] if len(running) == 1 else None
     bot_key = None
     if session_id:

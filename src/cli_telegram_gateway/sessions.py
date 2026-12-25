@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -128,6 +129,7 @@ class SessionManager:
         return data
 
     def _save_state(self) -> None:
+        self._unsaved = True
         temporary = self.state_path.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(self._state, ensure_ascii=False, indent=2) + "\n",
@@ -138,7 +140,7 @@ class SessionManager:
         self._unsaved = False
 
     def flush(self) -> None:
-        """Write usage snapshots that were kept in memory; called on shutdown."""
+        """Flush deferred snapshots and retry failed saves on publisher ticks or shutdown."""
         with self._lock:
             if self._unsaved:
                 self._save_state()
@@ -409,6 +411,7 @@ class SessionManager:
             routes[self._message_key(chat_id, message_id, bot_key)] = session_id
             if len(routes) > 2000:
                 for key in list(routes)[: len(routes) - 2000]:
+                    self._retire_message(key)
                     routes.pop(key, None)
             self._save_state()
 
@@ -542,6 +545,93 @@ class SessionManager:
             self._save_state()
             return token
 
+    def _retire_message(self, key: str) -> None:
+        retired = self._state.setdefault("retired_messages", {})
+        retired[key] = True
+        while len(retired) > 2000:
+            retired.pop(next(iter(retired)))
+
+    def is_retired_message(self, chat_id: int, message_id: int, bot_key: str) -> bool:
+        with self._lock:
+            return self._message_key(chat_id, message_id, bot_key) in self._state.get("retired_messages", {})
+
+    def has_message_route(self, chat_id: int, message_id: int, bot_key: str) -> bool:
+        with self._lock:
+            return self._message_key(chat_id, message_id, bot_key) in self._state["message_routes"]
+
+    def pending_inputs(self) -> dict[str, list[dict]]:
+        with self._lock:
+            return {sid: list(items) for sid, items in self._state.get("queues", {}).items()}
+
+    def save_queue(self, session_id: str, items: list[dict], *, starting: dict | None = None) -> None:
+        with self._lock:
+            queues = self._state.setdefault("queues", {})
+            if items:
+                queues[session_id] = items
+            else:
+                queues.pop(session_id, None)
+            if starting:
+                self._state["in_flight"][session_id] = starting
+            self._save_state()
+
+    def receipt(self, bot_key: str, offset: int, chat_id: int | None) -> None:
+        # A receipt advances the offset and records uncertainty in the same replacement.
+        with self._lock:
+            if chat_id is not None:
+                self._state.setdefault("receipts", {})[bot_key] = {"chat_id": chat_id, "offset": offset}
+            self.set_telegram_offset(offset, bot_key)
+
+    def receipts(self) -> dict[str, dict]:
+        with self._lock:
+            return dict(self._state.get("receipts", {}))
+
+    def acknowledge(self, bot_key: str) -> None:
+        with self._lock:
+            if self._state.get("receipts", {}).pop(bot_key, None):
+                self._save_state()
+
+    def unfinished_route(self, session_id: str) -> str | None:
+        with self._lock:
+            record = self._state["in_flight"].get(session_id)
+            return record.get("bot_key", "default") if record else None
+
+    def finish_with_delivery(self, key: str, record: dict) -> list[dict]:
+        """One atomic hand-off. Never rerun a CLI to repair Telegram delivery."""
+        with self._lock:
+            pending = self._state.setdefault("deliveries", {})
+            expired = []
+            now = time.time()
+            for token, item in list(pending.items()):
+                if now - item["created"] > 7 * 86400 or len(pending) >= 32:
+                    expired.append(pending.pop(token))
+            pending[key] = dict(record, created=now, sending=False)
+            current = self._state["in_flight"].get(record["session"])
+            if current and current["turn_id"] in (record["turn"], record["view_turn"]):
+                self._state["in_flight"].pop(record["session"])
+            self._save_state()
+            return expired
+
+    def deliveries(self) -> dict[str, dict]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._state.get("deliveries", {}).items()}
+
+    def delivery_progress(self, key: str, ids: list[int], *, sending: bool) -> int | None:
+        with self._lock:
+            item = self._state.get("deliveries", {}).get(key)
+            if item is None:
+                return None
+            first = sending and "first_attempt" not in item
+            if first:
+                item["first_attempt"] = max(0, int(time.time() - item["created"]))
+            item.update(ids=list(ids), sending=sending)
+            self._save_state()
+            return item["first_attempt"] if first else None
+
+    def delivered(self, key: str) -> None:
+        with self._lock:
+            if self._state.get("deliveries", {}).pop(key, None):
+                self._save_state()
+
     def set_in_flight(
         self,
         session_id: str,
@@ -640,7 +730,14 @@ class SessionManager:
     def stop(self, session: CliSession) -> None:
         with self._lock:
             self._state["sessions"].pop(session.session_id, None)
+            self._state.setdefault("queues", {}).pop(session.session_id, None)
+            for key, item in list(self._state.setdefault("deliveries", {}).items()):
+                if item["session"] == session.session_id:
+                    del self._state["deliveries"][key]
             self._state["in_flight"].pop(session.session_id, None)
+            for key, value in self._state.get("message_routes", {}).items():
+                if value == session.session_id:
+                    self._retire_message(key)
             self._state["message_routes"] = {
                 key: value
                 for key, value in self._state.get("message_routes", {}).items()

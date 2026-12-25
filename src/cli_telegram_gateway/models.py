@@ -30,7 +30,7 @@ EFFORTS: dict[str, tuple[str, ...]] = {
     "codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
     "grok": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
-    "agy": ("low", "medium", "high", "xhigh", "max"),
+    "agy": ("low", "medium", "high", "xhigh", "max", "none"),
 }
 
 _MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -127,6 +127,12 @@ def _list_codex_models() -> list[str]:
         if isinstance(slug, str) and item.get("visibility", "list") == "list" and slug:
             slugs.append(slug)
     return slugs
+
+
+def grok_default_model(command: tuple[str, ...]) -> str | None:
+    output = _run_listing((*command, "models"), timeout=5)
+    match = re.search(r"(?mi)^\s*Default model:\s*([A-Za-z0-9._/-]+)[ \t]*$", output)
+    return match[1] if match and len(match[1]) <= 160 else None
 
 
 def _list_grok_models(command: tuple[str, ...]) -> list[str]:

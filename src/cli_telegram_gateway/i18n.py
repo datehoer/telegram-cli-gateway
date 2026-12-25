@@ -42,6 +42,48 @@ def N_(text: str) -> str:
 
 
 ZH: dict[str, str] = {
+    "Claude: signed in": "Claude：已登录",
+    "Claude: sign-in required": "Claude：需要登录",
+    "Claude: login status unavailable": "Claude：暂时无法确认登录状态",
+    "Offline: {names}. Retry with /reload all.": "未就绪：{names}，可用 /reload all 重试。",
+    'An input was interrupted during dispatch. Check /tasks and /outbox before repeating it.': '消息处理被中断。请先查看 /tasks 和 /outbox，避免重复执行。',
+    'Answer exceeds recovery storage. Check native history for {id}.': '回答超出恢复存储上限，请查看 {id} 的原生历史。',
+    'CLI default · last reported: {value}': 'CLI 默认 · 最近报告的模型为 {value}',
+    'Check delivery': '请核对送达情况',
+    'Check native history · /resume {id} or /cancel {id}': '请核对原生历史 · /resume {id} 或 /cancel {id}',
+    'Check pending answers': '检查待投递的回答',
+    'Confirm session removal': '确认移除会话',
+    'Continue a saved queue': '继续已保存的队列',
+    'Could not resume AGY. The session remains archived.': 'AGY 恢复失败，会话仍保留在归档中。',
+    'Delete {session} ({id})? This stops the task and clears {count} queued inputs.\nDirectory: {cwd}\nUse /interrupt to keep this session.': '删除会话 {session}（{id}）？将停止任务并清空 {count} 条排队输入。\n目录：{cwd}\n如需保留会话，请用 /interrupt。',
+    'Delivery uncertain for {id}. Check /outbox before resending.': '{id} 是否送达尚未确认。请先查看 /outbox 再决定是否补发。',
+    'Dismiss a saved answer by receipt ID': '按回执编号丢弃暂存回答',
+    'Gateway {revision} · {bots} bots · {tasks} execution records · dispatching {receipts}\nQueued {queued} · oldest {oldest_queue}s · paused queues {paused} · downloads {downloads} · uploads {uploads}\nPending results {results} · oldest {age}s · latest completion to first send {latency}\nPublisher last tick {tick}s ago · errors {errors}\nReceived files {files} · {size:.1f} MiB · limit {limit} MiB · auto-send {mode}': '网关 {revision} · {bots} 个机器人 · {tasks} 条执行记录 · 派发中 {receipts}\n排队 {queued} · 最久等待 {oldest_queue} 秒 · 暂停队列 {paused} · 下载 {downloads} · 上传 {uploads}\n待投递 {results} · 最久等待 {age} 秒 · 最近完成到首次尝试 {latency}\n上次检查投递在 {tick} 秒前 · 异常 {errors} 次\n已收文件 {files} 个 · {size:.1f} MiB · 单文件上限 {limit} MiB · 自动发送 {mode}',
+    'Installed CLI versions (new processes)': '已安装的 CLI 版本（新进程生效）',
+    'Interrupted {count} direct commands.': '已中断 {count} 个直接命令。',
+    'Native profile model: {model}': '原生配置中的模型：{model}',
+    'No pending answers.': '没有待投递的回答。',
+    'Paused · /drain {id}': '队列已暂停 · /drain {id}',
+    'Pending answers · /resend ID or /dismiss ID': '待投递回答 · /resend 编号 补发，/dismiss 编号 丢弃',
+    'Queue unavailable. Check /tasks and resolve any /resume or /cancel first.': '队列暂时不能继续。请查看 /tasks，先用 /resume 或 /cancel 处理未完成的任务。',
+    'Resend a saved answer by receipt ID': '按回执编号补发已保存的回答',
+    'Resending the saved answer without running the CLI.': '正在补发已保存的回答，不会重新运行 CLI。',
+    'Restored. Switch with /use {id}': '已恢复。用 /use {id} 切换。',
+    'Restoring session…': '正在恢复会话…',
+    'Running /{command}': '正在运行 /{command}',
+    'Saved answer dismissed.': '已丢弃暂存回答。',
+    'Saved queue paused: {count}. Check /tasks, then /drain {id}.': '已保存 {count} 条排队输入并暂停。请先检查 /tasks，再用 /drain {id} 继续。',
+    'Saved result expired for {id}. Check native history.': '{id} 的暂存回答已过期，请查看原生历史。',
+    'Send text to the current session': '向当前会话发送文字',
+    'Sensitive preview hidden': '已隐藏可能含敏感内容的预览',
+    'Show installed CLI versions': '查看已安装的 CLI 版本',
+    'Show queue, delivery and storage health': '查看队列、投递与存储状态',
+    'Start unconfirmed for {id}. Check the native session before /resume or /cancel.': '无法确认 {id} 是否已启动。请先核对原生会话，再决定 /resume 或 /cancel。',
+    'That reply target expired. Select a session with /use and send again.': '原回复目标已失效。请用 /use 选择会话后重新发送。',
+    'Unavailable': '暂不可用',
+    'Unknown receipt or delivery already active. Check /outbox.': '回执不存在或正在投递，请查看 /outbox。',
+    '{name} · {remaining:.0%} remaining': '{name} · 剩余 {remaining:.0%}',
+    '{value} (native session)': '{value}（原生会话）',
     "Choose {number}": "选择 {number}",
     "Reply to this message. Work continues meanwhile.": "直接回复这条消息即可，其他工作会继续。",
     "Choose an option or reply to this message. Work continues meanwhile.": "点选下方按钮，或直接回复这条消息。其他工作会继续。",
@@ -98,6 +140,12 @@ ZH: dict[str, str] = {
 /back                  Return to the previous session
 /sessions              List sessions
 /tasks                 Show running tasks and queues
+/health                Queue, delivery and storage health
+/versions              Installed CLI versions
+/outbox                Pending answers and receipt IDs
+/resend <receipt>      Send a saved answer without another CLI turn
+/dismiss <receipt>     Remove the saved answer
+/drain [session]       Continue a paused queue
 /tgstats               Show Telegram write and rate-limit stats
 /where                 Show the current session and directory
 /status                Show CLI status, context usage and account quota
@@ -105,10 +153,10 @@ ZH: dict[str, str] = {
 /interrupt             Interrupt the current task
 /resume [session]      Continue the last interrupted task
 /cancel [session]      Give up the last interrupted task
-/compact               Compact the current session's context (Codex, Pi)
+/compact               Compact the current session's context (Codex, AGY, Pi)
 /clear                 Start a new conversation and clear the context
 /reload [current|all]  Reload the current session's CLI or all CLIs
-/stop [session-id|cli] Stop a session
+/stop [session-id|cli] Remove a session (asks to confirm)
 /rename [session] <name>  Rename a session
 /archive [session]     Archive a session
 /delete [session]      Delete a session (asks to confirm)
@@ -127,6 +175,12 @@ Plain text, files and images go straight to the current session. All CLIs run wi
 /back               回到上一个会话
 /sessions           查看会话列表
 /tasks              查看当前任务与等待队列
+/health             查看队列、投递与存储状态
+/versions           查看已安装的 CLI 版本
+/outbox             查看待投递的回答与回执编号
+/resend <编号>      仅补发回答，不重新执行任务
+/dismiss <编号>     丢弃暂存的回答
+/drain [会话]       继续已暂停的队列
 /tgstats            查看 Telegram 写入与限流统计
 /where              查看当前会话和目录
 /status             查看 CLI 状态、上下文用量与账户额度
@@ -134,10 +188,10 @@ Plain text, files and images go straight to the current session. All CLIs run wi
 /interrupt          中断当前任务
 /resume [会话]      继续上次被中断的任务
 /cancel [会话]      放弃上次被中断的任务
-/compact            压缩当前会话上下文（Codex、Pi）
+/compact            压缩当前会话上下文（Codex、AGY、Pi）
 /clear              当前会话开新对话，清空上下文
 /reload [current|all] 重载当前会话或全部 CLI
-/stop [会话ID|cli]  停止会话
+/stop [会话ID|cli]  移除会话（需确认）
 /rename [会话] 名称  重命名会话
 /archive [会话]     归档会话
 /delete [会话]      删除会话（需确认）
@@ -165,7 +219,6 @@ Plain text, files and images go straight to the current session. All CLIs run wi
     "Compact the session context": "压缩当前会话上下文",
     "Start a new conversation": "当前会话开新对话",
     "Reload CLI backends": "重载 CLI 后端",
-    "Stop a session": "停止会话",
     "Rename a session": "重命名会话",
     "Archive a session": "归档会话",
     "Delete a session": "删除会话",
@@ -237,9 +290,6 @@ Permissions: no approval prompts""": "当前：{session}\nCLI：{cli}\n目录：
     "Reload failed: {error}": "重载失败：{error}",
     "{session} model set to {model} (applies from the next task).": "{session} 模型已设为 {model}（下次任务生效）。",
     "{session} reasoning effort set to {effort} (applies from the next task).": "{session} 推理力度已设为 {effort}（下次任务生效）。",
-    "No session to stop was found.": "找不到要停止的会话。",
-    "Could not stop the session; its record was kept. Try again later.": "停止失败，会话记录已保留，请稍后重试。",
-    "Stopped {session}.": "已停止 {session}。",
     "Usage: /rename [session-id] <new name>": "用法：/rename [会话ID] <新名称>",
     "Rename failed: {error}": "重命名失败：{error}",
     "Renamed {session} to “{name}”.": "已将 {session} 重命名为「{name}」。",
@@ -262,7 +312,6 @@ Permissions: no approval prompts""": "当前：{session}\nCLI：{cli}\n目录：
     "Archived {session}. Use /sessions all to view or restore it.": "已归档 {session}。用 /sessions all 查看或恢复。",
     "Delete": "确认删除",
     "Cancel": "取消",
-    "Permanently delete session {session} ({id})?": "确认永久删除会话 {session}（{id}）？",
     " · {count} queued": " · 排队 {count}",
     "{session} ({id}) · {cli}": "{session}（{id}） · {cli}",
     "Status: {status}": "状态：{status}",

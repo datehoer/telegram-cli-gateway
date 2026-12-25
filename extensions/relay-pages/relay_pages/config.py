@@ -87,7 +87,9 @@ def load_settings(project_dir: Path = PROJECT_DIR) -> Settings:
     def setting(name: str, default: str) -> str:
         return os.environ.get(name) or local.get(name) or default
 
-    gateway_dir = Path(setting("RELAY_PAGES_GATEWAY_DIR", str(GATEWAY_DIR)))
+    live = Path("/srv/live/telegram-gateway")
+    default = live if GATEWAY_DIR == Path("/srv/projects/telegram-cli-gateway") and live.is_dir() else GATEWAY_DIR
+    gateway_dir = Path(setting("RELAY_PAGES_GATEWAY_DIR", str(default)))
     gateway = read_env_file(gateway_dir / ".env")
     tokens = {key: gateway[name] for key, name in BOT_TOKEN_KEYS if gateway.get(name)}
     return Settings(

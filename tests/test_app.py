@@ -1726,7 +1726,7 @@ class GatewayEventTests(unittest.TestCase):
             app.sessions.set_in_flight(session.session_id, session.chat_id, "turn-1")
             started: list[str] = []
             app._start_session_turn = (  # type: ignore[method-assign]
-                lambda _chat, _session, text, _attachments=(): started.append(text)
+                lambda _chat, _session, text, _attachments=(), *, resuming: started.append(text)
             )
             sent: list[str] = []
             app._send = lambda _chat, text: sent.append(text)  # type: ignore[method-assign]

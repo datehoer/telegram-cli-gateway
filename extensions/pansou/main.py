@@ -63,6 +63,7 @@ class Client:
             with self.opener.open(request, timeout=45 if path == "/api/search" else 5) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
+            error.close()
             raise SearchError(tr("PanSou request failed (HTTP {code}).", "PanSou 请求失败（HTTP {code}）。").format(code=error.code)) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise SearchError(tr("Cannot reach PanSou; try again shortly.", "暂时无法连接 PanSou，请稍后重试。")) from None

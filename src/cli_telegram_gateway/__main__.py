@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -23,7 +24,7 @@ def check_config(config: Config) -> int:
     for cli in config.enabled_clis:
         command = config.cli_commands[cli]
         executable = shutil.which(command[0]) if not Path(command[0]).is_absolute() else command[0]
-        exists = bool(executable and Path(executable).exists())
+        exists = bool(executable and Path(executable).is_file() and os.access(executable, os.X_OK))
         print(f"{cli}: {executable if exists else 'MISSING'}")
         model = config.default_model_for(cli)
         effort = config.default_effort_for(cli)
@@ -47,7 +48,7 @@ def check_config(config: Config) -> int:
         for command in sorted(commands.values(), key=lambda item: item.command):
             executable = command.spawn_argv()[0]
             resolved = shutil.which(executable) if not Path(executable).is_absolute() else executable
-            state = resolved if resolved and Path(resolved).exists() else "MISSING"
+            state = resolved if resolved and Path(resolved).is_file() and os.access(resolved, os.X_OK) else "MISSING"
             print(f"/{command.command}: {command.name} -> {executable} ({state}), cwd={command.cwd}")
             if state == "MISSING":
                 problems.append(f"extension /{command.command} executable is missing")
