@@ -89,8 +89,8 @@ def main():
                 if not requested:
                     (folder / "polling-paused").unlink(missing_ok=True)
                     requested = time.monotonic()
-                    pause.write_text(f"{pid} {time.time() + 90}")
-                elif time.monotonic() - requested > 70:
+                    pause.write_text(f"{pid} {time.time() + 120}")
+                elif quiet_since is None and time.monotonic() - requested > 70:
                     raise TimeoutError("Pollers did not drain")
             if not idle(folder, pid):
                 quiet_since = None

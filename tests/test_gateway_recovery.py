@@ -443,3 +443,100 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(check_config(config), 1)
             path.chmod(0o700)
             self.assertEqual(check_config(config), 0)
+
+    def test_sigterm_delivered_to_worker_thread_exits_run_promptly(self):
+        import signal
+        import time
+
+        app = self.app
+        app._acquire_singleton_lock = lambda: None
+        app._prepare_sessions = lambda: None
+        app._recover_saved_work = lambda: None
+        app._recover_interrupted_turns = lambda: None
+        app.codex.start = Mock()
+        app.codex.close = Mock()
+        app.agy.start = Mock()
+        app.agy.close = Mock()
+        app.direct_commands.shutdown = Mock()
+        for client in app._telegrams.values():
+            client.set_commands = Mock()
+            client.get_updates = lambda *_a, **_kw: (app.stop_event.wait(0.05), [])[1]
+
+        worker_tid: list[int] = []
+        ready = threading.Event()
+        sent = threading.Event()
+
+        def worker():
+            worker_tid.append(threading.get_ident())
+            ready.set()
+            app.stop_event.wait(5)
+
+        def trigger():
+            ready.wait(2)
+            # Wait until run() has started its pollers and entered the main wait loop.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                if (app.config.runtime_dir / "pollers-ready").is_file():
+                    break
+                time.sleep(0.02)
+            signal.pthread_kill(worker_tid[0], signal.SIGTERM)
+            sent.set()
+
+        old_term = signal.getsignal(signal.SIGTERM)
+        old_int = signal.getsignal(signal.SIGINT)
+        t_worker = threading.Thread(target=worker, daemon=True)
+        t_trigger = threading.Thread(target=trigger, daemon=True)
+        t_worker.start()
+        t_trigger.start()
+        started = time.monotonic()
+        try:
+            app.run()
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+        elapsed = time.monotonic() - started
+        self.assertTrue(sent.is_set())
+        self.assertLess(elapsed, 3.0)
+        self.assertTrue(app.stop_event.is_set())
+        self.assertTrue(app.codex._closing.is_set())
+        self.assertTrue(app.agy._closing.is_set())
+        app.direct_commands.shutdown.assert_called_once()
+
+    def test_poller_leaves_updates_unacknowledged_when_stopped_during_get_updates(self):
+        dispatched: list[dict] = []
+
+        def fake_get_updates(_offset, _timeout):
+            self.app._on_signal()
+            return [test_app.text_update(500, 1, "should wait for new gateway")]
+
+        self.app._telegram("default").get_updates = fake_get_updates
+        self.app._dispatch_update = lambda _bot, upd: dispatched.append(upd)
+
+        self.app._poll_bot("default")
+
+        self.assertEqual(dispatched, [])
+        self.assertEqual(self.app.sessions.receipts(), {})
+        self.assertIsNone(self.app.sessions.get_telegram_offset("default"))
+
+    def test_poller_stops_mid_batch_leaving_remaining_updates_unacknowledged(self):
+        dispatched: list[int] = []
+        batches = [
+            [
+                test_app.text_update(501, 1, "first"),
+                test_app.text_update(502, 1, "second"),
+            ]
+        ]
+
+        self.app._telegram("default").get_updates = lambda _o, _t: batches.pop(0) if batches else []
+
+        def fake_dispatch(_bot, upd):
+            dispatched.append(upd["update_id"])
+            self.app._on_signal()
+
+        self.app._dispatch_update = fake_dispatch
+
+        self.app._poll_bot("default")
+
+        self.assertEqual(dispatched, [501])
+        self.assertEqual(self.app.sessions.receipts(), {})
+        self.assertEqual(self.app.sessions.get_telegram_offset("default"), 502)

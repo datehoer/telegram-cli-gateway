@@ -5207,11 +5207,16 @@ class GatewayApp:
             "stickers and similar messages are not forwarded to the CLI."
         ))
 
-    def stop(self, *_args: object) -> None:
+    def _on_signal(self, *_args: object) -> None:
+        # Keep the POSIX signal handler lock-free and non-blocking; main-thread
+        # cleanup in run() terminates direct commands after waking.
         self.codex.begin_shutdown()
         self.agy.begin_shutdown()
-        self.direct_commands.shutdown()
         self.stop_event.set()
+
+    def stop(self, *_args: object) -> None:
+        self._on_signal()
+        self.direct_commands.shutdown()
 
     def _dispatch_update(self, bot_key: str, update: dict[str, Any]) -> None:
         # Keep the pre-multi-bot single-dispatch ordering while each Bot long-polls
@@ -5272,10 +5277,14 @@ class GatewayApp:
                 if self.stop_event.is_set():
                     break
                 updates = telegram.get_updates(offset, self.config.poll_timeout)
+                if self.stop_event.is_set():
+                    break
                 batch = self._coalesce_updates(
                     self._await_text_fragments(telegram, offset, updates)
                 )
                 for update in self._coalesce_text_fragments(batch):
+                    if self.stop_event.is_set():
+                        break
                     update_id = update.get("update_id")
                     if isinstance(update_id, int):
                         if offset is not None and update_id < offset:
@@ -5296,6 +5305,8 @@ class GatewayApp:
                     else:
                         self.sessions.acknowledge(bot_key)
             except TelegramError as exc:
+                if self.stop_event.is_set():
+                    break
                 LOGGER.error("Telegram bot %s: %s", bot_key, exc)
                 delay = max(1.0, exc.retry_after or 3.0)
                 self.stop_event.wait(delay)
@@ -5305,8 +5316,8 @@ class GatewayApp:
 
     def run(self) -> None:
         self._acquire_singleton_lock()
-        signal.signal(signal.SIGTERM, self.stop)
-        signal.signal(signal.SIGINT, self.stop)
+        signal.signal(signal.SIGTERM, self._on_signal)
+        signal.signal(signal.SIGINT, self._on_signal)
         try:
             for name, backend in (("codex", self.codex), ("agy", self.agy)):
                 if name in self.config.enabled_clis:
@@ -5354,11 +5365,15 @@ class GatewayApp:
                 len(self._telegrams),
                 len(self.config.allowed_user_ids),
             )
-            self.stop_event.wait()
+            # Poll with a short timeout so SIGTERM delivered to a worker thread still
+            # runs _on_signal on the main thread instead of hanging in an unbounded futex.
+            while not self.stop_event.wait(0.2):
+                pass
             for thread in poll_threads:
                 thread.join(timeout=3)
             status_thread.join(timeout=3)
         finally:
+            self.direct_commands.shutdown()
             self.headless.close()
             if "codex" in self.config.enabled_clis:
                 self.codex.close()
