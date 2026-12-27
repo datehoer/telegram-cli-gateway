@@ -117,6 +117,15 @@ STATE_LABELS = {
     STATE_IDLE: N_("🟢 Idle"),
 }
 
+GOAL_STATUS_LABELS = {
+    "active": N_("Active"),
+    "paused": N_("Paused"),
+    "blocked": N_("Blocked"),
+    "usageLimited": N_("Usage limit reached"),
+    "budgetLimited": N_("Token budget reached"),
+    "complete": N_("Complete"),
+}
+
 # Sent to the CLI as new user input on recovery (headless backends resume by turn_count).
 RESUME_PROMPT = (
     "[Task recovery] Your previous task did not finish because the gateway restarted or "
@@ -154,6 +163,7 @@ HELP_TEXT = N_("""Remote CLI gateway
 /delete [session]      Delete a session (asks to confirm)
 /model [name]          Show or switch the current session's model
 /effort [level]        Show or switch the reasoning effort
+/goal [text|pause|resume|clear]  Manage a Codex thread goal
 /send <text>           Send text to the current CLI explicitly
 /commands              List direct command extensions
 /help                  Show this help
@@ -191,6 +201,7 @@ BOT_COMMANDS = (
     ("delete", N_("Delete a session")),
     ("model", N_("Switch the session model")),
     ("effort", N_("Switch the reasoning effort")),
+    ("goal", N_("Inspect or manage a Codex goal")),
     ("commands", N_("List direct command extensions")),
     ("help", N_("Show help")),
 )
@@ -958,6 +969,27 @@ class GatewayApp:
             else:
                 self._send_effort_picker(chat_id, session)
             return
+        if command == "goal":
+            session = self._current_or_reply(chat_id)
+            if not session:
+                return
+            if session.backend != "codex-app-server" or not session.external_id:
+                self._send(
+                    chat_id,
+                    tr(
+                        "{session} ({cli}) does not support /goal; only Codex sessions support native thread goals.",
+                        session=session.label, cli=session.cli,
+                    ),
+                )
+                return
+            self._run_in_background(
+                f"goal-{session.session_id}",
+                self._handle_goal_command,
+                chat_id,
+                session,
+                raw_args.strip(),
+            )
+            return
         if command == "rename":
             args = self._parse_args(chat_id, raw_args)
             if args is None:
@@ -1328,6 +1360,17 @@ class GatewayApp:
         if full:
             lines.extend(usage_lines(session.usage))
             if session.backend == "codex-app-server":
+                if session.external_id:
+                    try:
+                        goal = self.codex.get_goal(session.external_id, timeout=5)
+                    except CodexBackendError:
+                        goal = None
+                    if goal:
+                        goal_status = self._goal_status_label(str(goal.get("status") or ""))
+                        objective = " ".join(str(goal.get("objective") or "").split())
+                        if len(objective) > 160:
+                            objective = objective[:157] + "..."
+                        lines.append(tr("Goal: {status} · {objective}", status=goal_status, objective=objective))
                 try:
                     lines.extend(quota_lines(self.codex.read_rate_limits()))
                 except CodexBackendError:
@@ -1564,6 +1607,141 @@ class GatewayApp:
         except TelegramError:
             LOGGER.exception("could not send effort picker to chat %s", chat_id)
 
+    @staticmethod
+    def _goal_status_label(status: str) -> str:
+        if status in GOAL_STATUS_LABELS:
+            return tr(GOAL_STATUS_LABELS[status])
+        return status or tr("Unavailable")
+
+    @staticmethod
+    def _format_goal_duration(seconds: int) -> str:
+        if seconds < 60:
+            return f"{seconds}s"
+        minutes, remainder = divmod(seconds, 60)
+        if minutes < 60:
+            return f"{minutes}m {remainder}s" if remainder else f"{minutes}m"
+        hours, rem_minutes = divmod(minutes, 60)
+        return f"{hours}h {rem_minutes}m" if rem_minutes else f"{hours}h"
+
+    def _goal_view(
+        self, session: CliSession, goal: dict[str, Any] | None
+    ) -> tuple[str, dict[str, Any] | None]:
+        if not goal:
+            return (
+                tr(
+                    "{session} has no goal set.\n"
+                    "Use /goal <objective> to set a Codex thread goal, or /effort persistent on supporting models (such as gpt-6.3-astra) for persistent mode.",
+                    session=session.label,
+                ),
+                None,
+            )
+        status_key = str(goal.get("status") or "")
+        lines = [
+            tr(
+                "{session} · Goal ({status})",
+                session=session.label,
+                status=self._goal_status_label(status_key),
+            )
+        ]
+        objective = str(goal.get("objective") or "").strip()
+        if objective:
+            lines.append(tr("Objective: {objective}", objective=objective))
+        progress_parts: list[str] = []
+        tokens_used = goal.get("tokensUsed")
+        token_budget = goal.get("tokenBudget")
+        time_used = goal.get("timeUsedSeconds")
+        if isinstance(tokens_used, int) and isinstance(token_budget, int) and token_budget > 0:
+            progress_parts.append(
+                tr("{used:,} / {budget:,} tokens", used=tokens_used, budget=token_budget)
+            )
+        elif isinstance(tokens_used, int) and tokens_used > 0:
+            progress_parts.append(tr("{used:,} tokens", used=tokens_used))
+        if isinstance(time_used, int) and time_used > 0:
+            progress_parts.append(self._format_goal_duration(time_used))
+        if progress_parts:
+            lines.append(tr("Progress: {details}", details=" · ".join(progress_parts)))
+        buttons: list[dict[str, str]] = []
+        if status_key == "active":
+            buttons.append({"text": tr("Pause"), "callback_data": f"goalpause:{session.session_id}"})
+        elif status_key in {"paused", "blocked", "usageLimited", "budgetLimited"}:
+            buttons.append({"text": tr("Resume"), "callback_data": f"goalresume:{session.session_id}"})
+        buttons.append({"text": tr("Clear"), "callback_data": f"goalclear:{session.session_id}"})
+        return "\n".join(lines), {"inline_keyboard": [buttons]}
+
+    def _send_goal_view(
+        self, chat_id: int, session: CliSession, goal: dict[str, Any] | None
+    ) -> None:
+        text, markup = self._goal_view(session, goal)
+        try:
+            self.telegram.send_message(chat_id, text, reply_markup=markup)
+        except TelegramError:
+            LOGGER.exception("could not send goal view to chat %s", chat_id)
+
+    def _handle_goal_command(self, chat_id: int, session: CliSession, arg: str) -> None:
+        refreshed = self.sessions.get(session.session_id) or session
+        thread_id = refreshed.external_id
+        if refreshed.backend != "codex-app-server" or not thread_id:
+            self._send(chat_id, tr("Session expired"))
+            return
+        subcommand = arg.lower()
+        try:
+            if not arg:
+                goal = self.codex.get_goal(thread_id)
+                self._send_goal_view(chat_id, refreshed, goal)
+            elif subcommand == "pause":
+                goal = self.codex.set_goal(thread_id, status="paused")
+                self._send_goal_view(chat_id, refreshed, goal)
+            elif subcommand == "resume":
+                goal = self.codex.set_goal(thread_id, status="active")
+                self._send_goal_view(chat_id, refreshed, goal)
+            elif subcommand == "clear":
+                cleared = self.codex.clear_goal(thread_id)
+                self._send(
+                    chat_id,
+                    tr("Cleared the goal for {session}.", session=refreshed.label)
+                    if cleared
+                    else tr("{session} has no goal set.", session=refreshed.label),
+                )
+            else:
+                goal = self.codex.set_goal(thread_id, objective=arg, status="active")
+                self._send_goal_view(chat_id, refreshed, goal)
+        except CodexBackendError as exc:
+            self._send(chat_id, tr("Goal command failed: {error}", error=exc))
+
+    def _run_goal_callback(
+        self, chat_id: int, message_id: int | None, session: CliSession, action: str
+    ) -> None:
+        refreshed = self.sessions.get(session.session_id) or session
+        thread_id = refreshed.external_id
+        if refreshed.archived or refreshed.backend != "codex-app-server" or not thread_id:
+            self._send(chat_id, tr("Session expired"))
+            return
+        try:
+            if action == "goalpause":
+                goal = self.codex.set_goal(thread_id, status="paused")
+                text, markup = self._goal_view(refreshed, goal)
+            elif action == "goalresume":
+                goal = self.codex.set_goal(thread_id, status="active")
+                text, markup = self._goal_view(refreshed, goal)
+            else:
+                cleared = self.codex.clear_goal(thread_id)
+                text = (
+                    tr("Cleared the goal for {session}.", session=refreshed.label)
+                    if cleared
+                    else tr("{session} has no goal set.", session=refreshed.label)
+                )
+                markup = None
+        except CodexBackendError as exc:
+            self._send(chat_id, tr("Goal command failed: {error}", error=exc))
+            return
+        try:
+            if isinstance(message_id, int):
+                self.telegram.edit_message(chat_id, message_id, text, reply_markup=markup)
+            else:
+                self.telegram.send_message(chat_id, text, reply_markup=markup)
+        except TelegramError:
+            LOGGER.exception("could not update goal card for chat %s", chat_id)
+
     def _handle_callback_query(self, callback: dict[str, Any]) -> None:
         query_id = callback.get("id")
         sender = callback.get("from")
@@ -1754,6 +1932,34 @@ class GatewayApp:
                         self.telegram.edit_message(chat_id, message_id, text, reply_markup=markup)
             except TelegramError:
                 LOGGER.exception("could not update model/effort picker for chat %s", chat_id)
+            return
+
+        if action in {"goalpause", "goalresume", "goalclear"}:
+            session = self.sessions.get(target)
+            if (
+                not session
+                or session.chat_id != chat_id
+                or session.archived
+                or session.backend != "codex-app-server"
+                or not session.external_id
+            ):
+                try:
+                    self.telegram.answer_callback_query(query_id, tr("Session expired"))
+                except TelegramError:
+                    pass
+                return
+            try:
+                self.telegram.answer_callback_query(query_id, tr("Updating goal…"))
+            except TelegramError:
+                pass
+            self._run_in_background(
+                f"goal-cb-{session.session_id}",
+                self._run_goal_callback,
+                chat_id,
+                message_id if isinstance(message_id, int) else None,
+                session,
+                action,
+            )
             return
 
         session = self.sessions.get(target)
@@ -3373,6 +3579,24 @@ class GatewayApp:
             if session.session_id in self._starting_events:
                 self._starting_events[session.session_id].append(("codex", (method, params)))
                 return
+        if method == "thread/goal/cleared":
+            return
+        if method == "thread/goal/updated":
+            goal = params.get("goal")
+            goal_turn_id = params.get("turnId")
+            if isinstance(goal, dict) and isinstance(goal_turn_id, str):
+                status_key = str(goal.get("status") or "")
+                if status_key in {"paused", "blocked", "usageLimited", "budgetLimited", "complete"}:
+                    with self._state_lock:
+                        has_view = (session.session_id, goal_turn_id) in self._turns
+                    if has_view:
+                        self._update_turn(
+                            session,
+                            goal_turn_id,
+                            "notice",
+                            tr("Goal status: {status}", status=self._goal_status_label(status_key)),
+                        )
+            return
         if method == "gateway/disconnected":
             with self._state_lock:
                 turn_id = self._codex_active_turns.get(thread_id)

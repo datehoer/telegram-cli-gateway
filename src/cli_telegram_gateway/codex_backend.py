@@ -338,6 +338,49 @@ class CodexAppServer:
         """Read account quotas without starting an inference turn."""
         return self.request("account/rateLimits/read", {}, timeout=5)
 
+    def get_goal(self, thread_id: str, timeout: float = 10) -> dict[str, Any] | None:
+        """Read the thread's native goal (thread/goal/get)."""
+        result = self.request("thread/goal/get", {"threadId": thread_id}, timeout=timeout)
+        if not isinstance(result, dict):
+            raise CodexBackendError("thread/goal/get response was not an object")
+        goal = result.get("goal")
+        return goal if isinstance(goal, dict) else None
+
+    def set_goal(
+        self,
+        thread_id: str,
+        *,
+        objective: str | None = None,
+        status: str | None = None,
+        token_budget: int | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a thread's native goal (thread/goal/set)."""
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "origin": "user",
+        }
+        if objective is not None:
+            params["objective"] = objective
+        if status is not None:
+            params["status"] = status
+        if token_budget is not None:
+            params["tokenBudget"] = token_budget
+        result = self.request("thread/goal/set", params)
+        goal = result.get("goal") if isinstance(result, dict) else None
+        if not isinstance(goal, dict):
+            raise CodexBackendError("thread/goal/set response did not include a goal")
+        return goal
+
+    def clear_goal(self, thread_id: str) -> bool:
+        """Clear a thread's native goal (thread/goal/clear)."""
+        result = self.request(
+            "thread/goal/clear",
+            {"threadId": thread_id, "origin": "user"},
+        )
+        if not isinstance(result, dict):
+            raise CodexBackendError("thread/goal/clear response was not an object")
+        return bool(result.get("cleared"))
+
     def archive_thread(self, thread_id: str) -> None:
         """Archive a thread so it leaves the active list (/clear archives the old thread)."""
         self.request("thread/archive", {"threadId": thread_id})

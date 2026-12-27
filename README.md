@@ -12,7 +12,8 @@ The product boundary and engineering principles are documented in [`AGENTS.md`](
 - `/tasks` provides interrupt-current, clear-queue, and interrupt-and-clear buttons; each session queues at most 20 inputs
 - `/sessions` returns Telegram buttons to switch, interrupt, archive, restore, and confirm deletion; each session shows a status badge (🟡 running / 🟢 idle / ⚫ last turn failed / 🔴 interrupted, resumable / ⏳ N queued)
 - `/rename` sets a human-readable session name; `/sessions all` lists archived sessions
-- `/model` inspects and switches the current session's model, `/effort` the reasoning effort (takes effect on the next turn; the choices come from each CLI's own model catalog, reused for 10 minutes and refreshed by `/reload`, and the selection is passed straight through, so the gateway never owns model routing)
+- `/model` inspects and switches the current session's model, `/effort` the reasoning effort (takes effect on the next turn; the choices come from each CLI's own model catalog, reused for 10 minutes and refreshed by `/reload`, and the selection is passed straight through, so the gateway never owns model routing; Codex includes `persistent` for models that support persistent mode)
+- `/goal [objective|pause|resume|clear]` inspects or manages a Codex session's native thread goal (`thread/goal/get`, `thread/goal/set`, `thread/goal/clear`), with inline buttons to pause, resume, or clear; `/status` also includes the active Codex goal summary
 - Replying to any earlier CLI result automatically switches back to that session before delivering the message
 - Codex uses `app-server`; Claude, Grok, and Pi use their own headless JSON streams
 - When Codex or Claude receives a new message mid-turn, it joins the current task natively: Codex through `turn/steer`, Claude through its stream-json input, which Claude reads at its next tool call or answers right after the current reply. After the CLI confirms it, a short acknowledgement appears at the bottom and subsequent progress follows it. Telegram publication runs off the input dispatcher; Grok and Pi queue inputs per-session FIFO and continue automatically once the turn finishes
@@ -202,6 +203,12 @@ Full field reference, plugin contract, and security boundary: [`extensions/READM
 /model
 /model sonnet
 /effort high
+/effort persistent
+/goal
+/goal Keep tests green while refactoring auth
+/goal pause
+/goal resume
+/goal clear
 /commands
 /example hello
 ```

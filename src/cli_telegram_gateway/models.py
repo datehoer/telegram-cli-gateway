@@ -27,7 +27,7 @@ CLAUDE_MODEL_ALIASES = ("opus", "sonnet", "haiku", "fable")
 # the CLI reports an error if the selected model does not support a level.
 EFFORTS: dict[str, tuple[str, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
-    "codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "codex": ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
     "grok": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
     "agy": ("low", "medium", "high", "xhigh", "max", "none"),

@@ -84,6 +84,39 @@ class CodexTurnInputTests(unittest.TestCase):
         self.assertEqual(captured["method"], "turn/steer")
         self.assertEqual(captured["params"]["expectedTurnId"], "turn-active")  # type: ignore[index]
 
+    def test_goal_rpcs_send_expected_methods_and_user_origin(self) -> None:
+        server = CodexAppServer(("codex",), lambda *_: None, lambda *_: None)
+        calls: list[tuple[str, dict[str, object], float]] = []
+
+        def fake_request(method: str, params: dict[str, object], timeout: float = 30) -> object:
+            calls.append((method, params, timeout))
+            if method == "thread/goal/get":
+                return {"goal": {"threadId": "t1", "objective": "ship it", "status": "active"}}
+            if method == "thread/goal/set":
+                return {"goal": {"threadId": "t1", "objective": "ship it", "status": params.get("status", "active")}}
+            if method == "thread/goal/clear":
+                return {"cleared": True}
+            raise AssertionError(method)
+
+        server.request = fake_request  # type: ignore[method-assign]
+        goal = server.get_goal("t1", timeout=5)
+        self.assertEqual(goal, {"threadId": "t1", "objective": "ship it", "status": "active"})
+        updated = server.set_goal("t1", objective="ship it", status="active")
+        self.assertEqual(updated["status"], "active")
+        paused = server.set_goal("t1", status="paused")
+        self.assertEqual(paused["status"], "paused")
+        self.assertTrue(server.clear_goal("t1"))
+
+        self.assertEqual(
+            calls,
+            [
+                ("thread/goal/get", {"threadId": "t1"}, 5),
+                ("thread/goal/set", {"threadId": "t1", "origin": "user", "objective": "ship it", "status": "active"}, 30),
+                ("thread/goal/set", {"threadId": "t1", "origin": "user", "status": "paused"}, 30),
+                ("thread/goal/clear", {"threadId": "t1", "origin": "user"}, 30),
+            ],
+        )
+
 
 @unittest.skipUnless(shutil.which("codex"), "Codex CLI is not installed")
 class CodexAppServerIntegrationTests(unittest.TestCase):

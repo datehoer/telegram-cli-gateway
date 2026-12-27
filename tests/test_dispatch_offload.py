@@ -280,6 +280,26 @@ class OffDispatchTests(unittest.TestCase):
             self.app._reload_cli_backends(1, session.session_id)
         clear.assert_called_once_with()
 
+    def test_goal_command_runs_off_dispatch_thread(self) -> None:
+        session = self.app.sessions.create_virtual(
+            "codex", self.project, 1, "codex-app-server", "thread-bg"
+        )
+        self.app.sessions.switch(1, session.session_id, "worker")
+        started, release = threading.Event(), threading.Event()
+
+        def slow_get_goal(_thread_id: str, timeout: float = 10) -> dict[str, Any]:
+            started.set()
+            release.wait(WAIT)
+            return {"threadId": "thread-bg", "objective": "Stay responsive", "status": "active"}
+
+        self.app.codex.get_goal = slow_get_goal  # type: ignore[method-assign]
+        self.app._dispatch_update("default", self.text_update("/goal"))
+        self.assertTrue(started.wait(WAIT))
+        self.app._dispatch_update("worker", self.text_update("/where"))
+        self.assertTrue(any(bot == "worker" and "Current" in text for bot, text in self.replies))
+        release.set()
+        self.wait_until(lambda: any(bot == "default" and "Stay responsive" in text for bot, text in self.replies))
+
 
 if __name__ == "__main__":
     unittest.main()

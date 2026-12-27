@@ -162,6 +162,7 @@ ZH: dict[str, str] = {
 /delete [session]      Delete a session (asks to confirm)
 /model [name]          Show or switch the current session's model
 /effort [level]        Show or switch the reasoning effort
+/goal [text|pause|resume|clear]  Manage a Codex thread goal
 /send <text>           Send text to the current CLI explicitly
 /commands              List direct command extensions
 /help                  Show this help
@@ -197,6 +198,7 @@ Plain text, files and images go straight to the current session. All CLIs run wi
 /delete [会话]      删除会话（需确认）
 /model [名称]       查看或切换当前会话模型
 /effort [级别]      查看或切换推理力度
+/goal [目标|pause|resume|clear] 管理 Codex 长任务目标
 /send <文本>        显式发送给当前 CLI
 /commands           列出直连命令扩展
 /help               查看帮助
@@ -224,6 +226,29 @@ Plain text, files and images go straight to the current session. All CLIs run wi
     "Delete a session": "删除会话",
     "Switch the session model": "切换当前会话模型",
     "Switch the reasoning effort": "切换推理力度",
+    "Inspect or manage a Codex goal": "查看或管理 Codex 长任务目标",
+    "Active": "进行中",
+    "Paused": "已暂停",
+    "Blocked": "已阻塞",
+    "Usage limit reached": "已达使用上限",
+    "Token budget reached": "已达 Token 预算上限",
+    "Complete": "已完成",
+    "{session} ({cli}) does not support /goal; only Codex sessions support native thread goals.": "{session}（{cli}）不支持 /goal；只有 Codex 会话支持原生线程目标。",
+    "Goal command failed: {error}": "目标操作失败：{error}",
+    "{session} has no goal set.": "{session} 当前未设置目标。",
+    "Cleared the goal for {session}.": "已清除 {session} 的目标。",
+    "{session} has no goal set.\nUse /goal <objective> to set a Codex thread goal, or /effort persistent on supporting models (such as gpt-6.3-astra) for persistent mode.": "{session} 当前未设置目标。\n使用 /goal <目标> 设置 Codex 线程目标；在支持的模型（如 gpt-6.3-astra）上可用 /effort persistent 开启持久模式。",
+    "{session} · Goal ({status})": "{session} · 目标（{status}）",
+    "Objective: {objective}": "目标内容：{objective}",
+    "Progress: {details}": "消耗：{details}",
+    "{used:,} / {budget:,} tokens": "{used:,} / {budget:,} tokens",
+    "{used:,} tokens": "{used:,} tokens",
+    "Pause": "暂停",
+    "Resume": "继续",
+    "Clear": "清除",
+    "Updating goal…": "正在更新目标…",
+    "Goal: {status} · {objective}": "目标：{status} · {objective}",
+    "Goal status: {status}": "目标状态：{status}",
     "List direct command extensions": "列出直连命令扩展",
     "Show help": "显示帮助",
     "🟡 Running": "🟡 运行中",

@@ -2964,6 +2964,216 @@ class GatewayEventTests(unittest.TestCase):
             self.assertIsNone(persisted.model)  # type: ignore[union-attr]
             self.assertIsNone(persisted.effort)  # type: ignore[union-attr]
 
+    def test_effort_picker_and_turn_support_codex_persistent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-p"
+            )
+            _text, markup = app._effort_view(session)
+            button_labels = [row[0]["text"] for row in markup["inline_keyboard"]]
+            self.assertIn("persistent", button_labels)
+
+            sent: list[str] = []
+            app._send = lambda _chat, text: sent.append(text)  # type: ignore[method-assign]
+            app.handle_update(text_update(1, 1, "/effort persistent"))
+            self.assertEqual(app.sessions.get(session.session_id).effort, "persistent")  # type: ignore[union-attr]
+
+            captured: dict[str, object] = {}
+            app.codex.start_turn = lambda thread_id, text, attachments=(), model=None, effort=None: (  # type: ignore[method-assign]
+                captured.update({"thread_id": thread_id, "effort": effort}) or "turn-p"
+            )
+            app._start_session_turn(1, app.sessions.get(session.session_id), "long task")  # type: ignore[arg-type]
+            self.assertEqual(captured, {"thread_id": "thread-p", "effort": "persistent"})
+
+    def test_goal_command_sets_inspects_pauses_resumes_and_clears_codex_goal(self) -> None:
+        self.assertIn("goal", dict(BOT_COMMANDS))
+        self.assertIn("/goal", HELP_TEXT)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-goal"
+            )
+            state: dict[str, Any] = {"goal": None}
+
+            def fake_get_goal(thread_id: str, timeout: float = 10) -> dict[str, Any] | None:
+                self.assertEqual(thread_id, "thread-goal")
+                return state["goal"]
+
+            def fake_set_goal(
+                thread_id: str,
+                *,
+                objective: str | None = None,
+                status: str | None = None,
+                token_budget: int | None = None,
+            ) -> dict[str, Any]:
+                self.assertEqual(thread_id, "thread-goal")
+                current = dict(state["goal"] or {"threadId": thread_id, "tokensUsed": 1200, "timeUsedSeconds": 95})
+                if objective is not None:
+                    current["objective"] = objective
+                if status is not None:
+                    current["status"] = status
+                if token_budget is not None:
+                    current["tokenBudget"] = token_budget
+                state["goal"] = current
+                return current
+
+            def fake_clear_goal(thread_id: str) -> bool:
+                self.assertEqual(thread_id, "thread-goal")
+                had = state["goal"] is not None
+                state["goal"] = None
+                return had
+
+            app.codex.get_goal = fake_get_goal  # type: ignore[method-assign]
+            app.codex.set_goal = fake_set_goal  # type: ignore[method-assign]
+            app.codex.clear_goal = fake_clear_goal  # type: ignore[method-assign]
+
+            messages: list[tuple[str, Any]] = []
+            app.telegram.send_message = (  # type: ignore[method-assign]
+                lambda _chat, text, reply_markup=None: messages.append((text, reply_markup)) or 10
+            )
+
+            app.handle_update(text_update(1, 1, "/goal"))
+            self.assertIn("has no goal set", messages[-1][0])
+            self.assertIn("/effort persistent", messages[-1][0])
+            self.assertIsNone(messages[-1][1])
+
+            app.handle_update(text_update(2, 2, "/goal Keep all tests green"))
+            self.assertEqual(state["goal"]["status"], "active")
+            self.assertEqual(state["goal"]["objective"], "Keep all tests green")
+            self.assertIn("Goal (Active)", messages[-1][0])
+            self.assertIn("Keep all tests green", messages[-1][0])
+            self.assertIn("1,200 tokens", messages[-1][0])
+            self.assertIn("1m 35s", messages[-1][0])
+            callbacks = [btn["callback_data"] for btn in messages[-1][1]["inline_keyboard"][0]]
+            self.assertEqual(callbacks, [f"goalpause:{session.session_id}", f"goalclear:{session.session_id}"])
+
+            app.handle_update(text_update(3, 3, "/goal pause"))
+            self.assertEqual(state["goal"]["status"], "paused")
+            callbacks = [btn["callback_data"] for btn in messages[-1][1]["inline_keyboard"][0]]
+            self.assertEqual(callbacks, [f"goalresume:{session.session_id}", f"goalclear:{session.session_id}"])
+
+            app.handle_update(text_update(4, 4, "/goal resume"))
+            self.assertEqual(state["goal"]["status"], "active")
+
+            app.handle_update(text_update(5, 5, "/goal clear"))
+            self.assertIsNone(state["goal"])
+            self.assertIn("Cleared the goal", messages[-1][0])
+
+            app.handle_update(text_update(6, 6, "/goal clear"))
+            self.assertIn("has no goal set", messages[-1][0])
+
+    def test_goal_command_rejects_non_codex_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            app.sessions.create_headless("claude", project, 1)
+            sent: list[str] = []
+            app._send = lambda _chat, text: sent.append(text)  # type: ignore[method-assign]
+            app.handle_update(text_update(1, 1, "/goal ship it"))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("does not support /goal", sent[0])
+
+    def test_goal_inline_callbacks_update_card_and_validate_session(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-cb"
+            )
+            state: dict[str, Any] = {
+                "goal": {"threadId": "thread-cb", "objective": "Optimize parser", "status": "active"}
+            }
+            app.codex.set_goal = lambda _tid, *, objective=None, status=None, token_budget=None: (  # type: ignore[method-assign]
+                state["goal"].update({"status": status or state["goal"]["status"]}) or dict(state["goal"])
+            )
+            app.codex.clear_goal = lambda _tid: bool(state.pop("goal", None))  # type: ignore[method-assign]
+            answered: list[str] = []
+            edited: list[tuple[int, str, Any]] = []
+            app.telegram.answer_callback_query = lambda _qid, text="": answered.append(text)  # type: ignore[method-assign]
+            app.telegram.edit_message = (  # type: ignore[method-assign]
+                lambda _chat, mid, text, reply_markup=None: edited.append((mid, text, reply_markup))
+            )
+
+            app.handle_update({
+                "callback_query": {
+                    "id": "q1", "from": {"id": 1}, "data": f"goalpause:{session.session_id}",
+                    "message": {"message_id": 42, "chat": {"id": 1, "type": "private"}},
+                }
+            })
+            self.assertEqual(answered[-1], "Updating goal…")
+            self.assertEqual(edited[-1][0], 42)
+            self.assertIn("Goal (Paused)", edited[-1][1])
+
+            app.handle_update({
+                "callback_query": {
+                    "id": "q2", "from": {"id": 1}, "data": f"goalresume:{session.session_id}",
+                    "message": {"message_id": 42, "chat": {"id": 1, "type": "private"}},
+                }
+            })
+            self.assertIn("Goal (Active)", edited[-1][1])
+
+            app.handle_update({
+                "callback_query": {
+                    "id": "q3", "from": {"id": 1}, "data": f"goalclear:{session.session_id}",
+                    "message": {"message_id": 42, "chat": {"id": 1, "type": "private"}},
+                }
+            })
+            self.assertIn("Cleared the goal", edited[-1][1])
+            self.assertIsNone(edited[-1][2])
+
+            # Another chat cannot operate on this session's goal buttons.
+            app.handle_update({
+                "callback_query": {
+                    "id": "q4", "from": {"id": 1}, "data": f"goalpause:{session.session_id}",
+                    "message": {"message_id": 42, "chat": {"id": 999, "type": "private"}},
+                }
+            })
+            self.assertEqual(answered[-1], "Session expired")
+
+    def test_status_shows_codex_goal_and_goal_notifications_do_not_leak_views(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-status"
+            )
+            app.codex.get_goal = lambda _tid, timeout=10: {  # type: ignore[method-assign]
+                "threadId": "thread-status",
+                "objective": "Keep latency below 120ms",
+                "status": "active",
+            }
+            app.codex.read_rate_limits = lambda: {}  # type: ignore[method-assign]
+            status_text = app._session_diagnostics_text(session, full=True)
+            self.assertIn("Goal: Active · Keep latency below 120ms", status_text)
+
+            # Goal query failure must not break /status.
+            app.codex.get_goal = lambda _tid, timeout=10: (_ for _ in ()).throw(CodexBackendError("boom"))  # type: ignore[method-assign]
+            fallback_text = app._session_diagnostics_text(session, full=True)
+            self.assertIn(session.session_id, fallback_text)
+            self.assertNotIn("Goal:", fallback_text)
+
+            # Outside an active turn, goal notifications must not create stray turn views.
+            app._on_codex_notification("thread/goal/updated", {
+                "threadId": "thread-status",
+                "turnId": None,
+                "goal": {"status": "paused", "objective": "Keep latency below 120ms"},
+            })
+            app._on_codex_notification("thread/goal/cleared", {"threadId": "thread-status"})
+            self.assertEqual(app._turns, {})
+
+            # During an active turn, a notable status update surfaces a notice.
+            view = app._register_turn(session, "turn-goal-1")
+            app._on_codex_notification("thread/goal/updated", {
+                "threadId": "thread-status",
+                "turnId": "turn-goal-1",
+                "goal": {"status": "budgetLimited", "objective": "Keep latency below 120ms"},
+            })
+            self.assertEqual(view.notice, "Goal status: Token budget reached")
+
 
 
 if __name__ == "__main__":

@@ -116,6 +116,7 @@ class ModelCatalogTests(unittest.TestCase):
     def test_efforts_per_cli(self) -> None:
         self.assertEqual(models.list_efforts("claude"), ["low", "medium", "high", "xhigh", "max"])
         self.assertIn("ultra", models.list_efforts("codex"))
+        self.assertIn("persistent", models.list_efforts("codex"))
         self.assertEqual(models.list_efforts("grok")[0], "none")
         self.assertIn("off", models.list_efforts("pi"))
         self.assertEqual(models.list_efforts("unknown"), [])
