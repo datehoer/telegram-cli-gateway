@@ -311,6 +311,22 @@ class SessionManager:
             session_id = chat.get("current")
             return self._session_from_state(session_id) if session_id else None
 
+    def current_bots_for_session(self, session_id: str, chat_id: int) -> list[str]:
+        chat_suffix = f":{chat_id}"
+        chat_str = str(chat_id)
+        bots: list[str] = []
+        with self._lock:
+            for entrance, chat in self._state["chats"].items():
+                if chat.get("current") != session_id:
+                    continue
+                if entrance == chat_str:
+                    bots.append("default")
+                elif entrance.endswith(chat_suffix):
+                    bot_key = entrance[: -len(chat_suffix)]
+                    if bot_key:
+                        bots.append(bot_key)
+        return bots
+
     def current_sessions(self) -> list[CliSession]:
         with self._lock:
             session_ids = {

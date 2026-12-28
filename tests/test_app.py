@@ -3174,6 +3174,154 @@ class GatewayEventTests(unittest.TestCase):
             })
             self.assertEqual(view.notice, "Goal status: Token budget reached")
 
+    def test_goal_autonomous_turns_route_to_originating_secondary_bot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(
+                project,
+                bot_tokens=(("default", "primary:test"), ("worker", "worker:test")),
+            )
+            default_session = app.sessions.create_headless("pi", project, 1)
+            goal_session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-goal-worker", bot_key="worker"
+            )
+            self.assertEqual(app.sessions.current(1, "default").session_id, default_session.session_id)
+            self.assertEqual(app.sessions.current(1, "worker").session_id, goal_session.session_id)
+
+            primary_sent: list[str] = []
+            worker_sent: list[str] = []
+            next_mid = iter(range(100, 200))
+            app._telegrams["default"].send_message = (  # type: ignore[method-assign]
+                lambda _chat, text, reply_markup=None, **_kw: primary_sent.append(text) or next(next_mid)
+            )
+            app._telegrams["default"].send_rich_markdown_parts = (  # type: ignore[method-assign]
+                lambda _chat, text, reply_markup=None, **_kw: primary_sent.append(text) or [next(next_mid)]
+            )
+            app._telegrams["worker"].send_message = (  # type: ignore[method-assign]
+                lambda _chat, text, reply_markup=None, **_kw: worker_sent.append(text) or next(next_mid)
+            )
+            app._telegrams["worker"].send_rich_markdown_parts = (  # type: ignore[method-assign]
+                lambda _chat, text, reply_markup=None, **_kw: worker_sent.append(text) or [next(next_mid)]
+            )
+            app._telegrams["worker"].edit_rich_markdown = (  # type: ignore[method-assign]
+                lambda _chat, _mid, text, reply_markup=None, **_kw: worker_sent.append(text)
+            )
+            app._telegrams["worker"].answer_callback_query = lambda *_a, **_kw: None  # type: ignore[method-assign]
+            app._telegrams["worker"].edit_message = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+            def emit_from_reader_thread(method: str, params: dict[str, Any]) -> None:
+                err: list[BaseException] = []
+
+                def run() -> None:
+                    try:
+                        app._on_codex_notification(method, params)
+                    except BaseException as exc:  # pragma: no cover - assertion path
+                        err.append(exc)
+
+                thread = threading.Thread(target=run)
+                thread.start()
+                thread.join(timeout=5)
+                self.assertFalse(err, err)
+
+            def fake_set_goal(
+                thread_id: str,
+                *,
+                objective: str | None = None,
+                status: str | None = None,
+                token_budget: int | None = None,
+            ) -> dict[str, Any]:
+                # Codex can emit turn/started on its reader thread before set_goal returns.
+                if objective is not None:
+                    emit_from_reader_thread(
+                        "turn/started",
+                        {"threadId": thread_id, "turn": {"id": "turn-goal-1"}},
+                    )
+                return {
+                    "threadId": thread_id,
+                    "objective": objective or "Fix UI",
+                    "status": status or "active",
+                }
+
+            steered: list[tuple[str, str, str]] = []
+            app.codex.set_goal = fake_set_goal  # type: ignore[method-assign]
+            app.codex.steer_turn = (  # type: ignore[method-assign]
+                lambda tid, turn_id, text, _attachments=(): steered.append((tid, turn_id, text)) or turn_id
+            )
+
+            app._dispatch_update("worker", text_update(1, 1, "/goal Fix UI"))
+            view1 = app._turns[(goal_session.session_id, "turn-goal-1")]
+            self.assertEqual(view1.bot_key, "worker")
+            self.assertEqual(app.sessions.unfinished_route(goal_session.session_id), "worker")
+
+            # Follow-up from worker steers the running goal turn instead of queuing.
+            app._dispatch_update("worker", text_update(2, 2, "status?"))
+            self.assertEqual(steered, [("thread-goal-worker", "turn-goal-1", "status?")])
+
+            emit_from_reader_thread(
+                "item/completed",
+                {
+                    "threadId": "thread-goal-worker",
+                    "turnId": "turn-goal-1",
+                    "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": "Done turn 1"},
+                },
+            )
+            emit_from_reader_thread(
+                "turn/completed",
+                {"threadId": "thread-goal-worker", "turn": {"id": "turn-goal-1", "status": "completed"}},
+            )
+            app._publish_updates()
+            app._publish_updates()
+            self.assertEqual(primary_sent, [])
+            self.assertTrue(any("Done turn 1" in text for text in worker_sent), worker_sent)
+
+            # Turn 1 finished and cleared in_flight; a second autonomous goal turn still routes to worker.
+            self.assertIsNone(app.sessions.unfinished_route(goal_session.session_id))
+            emit_from_reader_thread(
+                "turn/started",
+                {"threadId": "thread-goal-worker", "turn": {"id": "turn-goal-2"}},
+            )
+            self.assertEqual(app._turns[(goal_session.session_id, "turn-goal-2")].bot_key, "worker")
+            self.assertEqual(app.sessions.unfinished_route(goal_session.session_id), "worker")
+
+            # Complete Turn 2 and clear in-memory goal routes (simulating a gateway restart):
+            # fallback resolves worker from sessions.current_bots_for_session.
+            emit_from_reader_thread(
+                "turn/completed",
+                {"threadId": "thread-goal-worker", "turn": {"id": "turn-goal-2", "status": "completed"}},
+            )
+            app._codex_goal_routes.clear()
+            emit_from_reader_thread(
+                "turn/started",
+                {"threadId": "thread-goal-worker", "turn": {"id": "turn-goal-3"}},
+            )
+            self.assertEqual(app._turns[(goal_session.session_id, "turn-goal-3")].bot_key, "worker")
+
+            # Inline goalresume callback from worker re-binds the goal route even if default also views it.
+            emit_from_reader_thread(
+                "turn/completed",
+                {"threadId": "thread-goal-worker", "turn": {"id": "turn-goal-3", "status": "completed"}},
+            )
+            app.sessions.switch(1, goal_session.session_id, "default")
+            app._dispatch_update("worker", {
+                "callback_query": {
+                    "id": "q-resume",
+                    "from": {"id": 1},
+                    "data": f"goalresume:{goal_session.session_id}",
+                    "message": {"message_id": 50, "chat": {"id": 1, "type": "private"}},
+                }
+            })
+            emit_from_reader_thread(
+                "turn/started",
+                {"threadId": "thread-goal-worker", "turn": {"id": "turn-goal-4"}},
+            )
+            self.assertEqual(app._turns[(goal_session.session_id, "turn-goal-4")].bot_key, "worker")
+
+            # A failed set_goal must not leave a stale goal route behind.
+            app._codex_goal_routes.clear()
+            app.codex.set_goal = lambda *_a, **_kw: (_ for _ in ()).throw(CodexBackendError("boom"))  # type: ignore[method-assign]
+            app._dispatch_update("worker", text_update(3, 3, "/goal Another objective"))
+            self.assertNotIn("thread-goal-worker", app._codex_goal_routes)
+
 
 
 if __name__ == "__main__":

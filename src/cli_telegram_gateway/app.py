@@ -365,6 +365,9 @@ class GatewayApp:
         self._drain_threads: dict[str, int] = {}
         self._pending_codex_compactions: dict[str, str] = {}
         self._codex_compaction_turns: dict[tuple[str, str], str] = {}
+        # Remember which Bot entrance activated a Codex goal so autonomous goal
+        # turns (including turns after the first finishes) reply in that Bot.
+        self._codex_goal_routes: dict[str, tuple[str, int]] = {}
         self._agy_compacting: set[str] = set()
         self._turns: dict[tuple[str, str], TurnView] = {}
         self.commands = load_direct_commands(
@@ -1217,6 +1220,7 @@ class GatewayApp:
                         self._interrupted_sessions.discard(session.session_id)
                         if session.external_id:
                             self._codex_active_turns.pop(session.external_id, None)
+                            self._codex_goal_routes.pop(session.external_id, None)
                     else:
                         self.sessions.set_archived(session.session_id, True)
                     self._session_states.pop(session.session_id, None)
@@ -1677,6 +1681,53 @@ class GatewayApp:
         except TelegramError:
             LOGGER.exception("could not send goal view to chat %s", chat_id)
 
+    def _set_codex_goal(
+        self,
+        thread_id: str,
+        *,
+        objective: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        bot_key = self._active_bot_key()
+        user_id = self._active_user_id()
+        remember_route = status == "active" or objective is not None
+        previous_route: tuple[str, int] | None = None
+        if remember_route:
+            with self._state_lock:
+                previous_route = self._codex_goal_routes.get(thread_id)
+                self._codex_goal_routes[thread_id] = (bot_key, user_id)
+        try:
+            return self.codex.set_goal(thread_id, objective=objective, status=status)
+        except CodexBackendError:
+            if remember_route:
+                with self._state_lock:
+                    if self._codex_goal_routes.get(thread_id) == (bot_key, user_id):
+                        if previous_route is None:
+                            self._codex_goal_routes.pop(thread_id, None)
+                        else:
+                            self._codex_goal_routes[thread_id] = previous_route
+            raise
+
+    def _codex_turn_route(self, session: CliSession) -> tuple[str | None, int | None]:
+        route = self.sessions.unfinished_route(session.session_id)
+        if route is not None:
+            return route, None
+        if session.external_id:
+            with self._state_lock:
+                goal_route = self._codex_goal_routes.get(session.external_id)
+            if goal_route and goal_route[0] in self._telegrams:
+                return goal_route[0], (goal_route[1] or None)
+        current_bots = [
+            bot
+            for bot in self.sessions.current_bots_for_session(session.session_id, session.chat_id)
+            if bot in self._telegrams
+        ]
+        if len(current_bots) == 1:
+            return current_bots[0], None
+        if current_bots:
+            return ("default" if "default" in current_bots else current_bots[0]), None
+        return None, None
+
     def _handle_goal_command(self, chat_id: int, session: CliSession, arg: str) -> None:
         refreshed = self.sessions.get(session.session_id) or session
         thread_id = refreshed.external_id
@@ -1689,13 +1740,15 @@ class GatewayApp:
                 goal = self.codex.get_goal(thread_id)
                 self._send_goal_view(chat_id, refreshed, goal)
             elif subcommand == "pause":
-                goal = self.codex.set_goal(thread_id, status="paused")
+                goal = self._set_codex_goal(thread_id, status="paused")
                 self._send_goal_view(chat_id, refreshed, goal)
             elif subcommand == "resume":
-                goal = self.codex.set_goal(thread_id, status="active")
+                goal = self._set_codex_goal(thread_id, status="active")
                 self._send_goal_view(chat_id, refreshed, goal)
             elif subcommand == "clear":
                 cleared = self.codex.clear_goal(thread_id)
+                with self._state_lock:
+                    self._codex_goal_routes.pop(thread_id, None)
                 self._send(
                     chat_id,
                     tr("Cleared the goal for {session}.", session=refreshed.label)
@@ -1703,7 +1756,7 @@ class GatewayApp:
                     else tr("{session} has no goal set.", session=refreshed.label),
                 )
             else:
-                goal = self.codex.set_goal(thread_id, objective=arg, status="active")
+                goal = self._set_codex_goal(thread_id, objective=arg, status="active")
                 self._send_goal_view(chat_id, refreshed, goal)
         except CodexBackendError as exc:
             self._send(chat_id, tr("Goal command failed: {error}", error=exc))
@@ -1718,13 +1771,15 @@ class GatewayApp:
             return
         try:
             if action == "goalpause":
-                goal = self.codex.set_goal(thread_id, status="paused")
+                goal = self._set_codex_goal(thread_id, status="paused")
                 text, markup = self._goal_view(refreshed, goal)
             elif action == "goalresume":
-                goal = self.codex.set_goal(thread_id, status="active")
+                goal = self._set_codex_goal(thread_id, status="active")
                 text, markup = self._goal_view(refreshed, goal)
             else:
                 cleared = self.codex.clear_goal(thread_id)
+                with self._state_lock:
+                    self._codex_goal_routes.pop(thread_id, None)
                 text = (
                     tr("Cleared the goal for {session}.", session=refreshed.label)
                     if cleared
@@ -3112,6 +3167,7 @@ class GatewayApp:
         turn_id: str,
         bot_key: str | None = None,
         *,
+        user_id: int | None = None,
         model_label: str | None = None,
         effort_label: str | None = None,
     ) -> TurnView:
@@ -3142,7 +3198,7 @@ class GatewayApp:
                 session=session,
                 turn_id=turn_id,
                 bot_key=bot_key or self._active_bot_key(),
-                user_id=self._active_user_id() or max(0, session.chat_id),
+                user_id=user_id or self._active_user_id() or max(0, session.chat_id),
             )
             self._assign_turn_labels(view, session, model_label, effort_label)
             self._turns[key] = view
@@ -3176,7 +3232,16 @@ class GatewayApp:
                     for (session_id, _candidate_turn), candidate in self._turns.items()
                     if session_id == session.session_id and candidate.status == "running"
                 ]
-            view = running[0] if len(running) == 1 else self._register_turn(session, turn_id)
+            if len(running) == 1:
+                view = running[0]
+            else:
+                route: str | None = None
+                user_id: int | None = None
+                if session.backend == "codex-app-server":
+                    route, user_id = self._codex_turn_route(session)
+                    if route and route not in self._telegrams:
+                        route = None
+                view = self._register_turn(session, turn_id, route, user_id=user_id)
         with self._state_lock:
             if kind == "delta" and isinstance(data, str):
                 view.parts.append(data)
@@ -3580,13 +3645,20 @@ class GatewayApp:
                 self._starting_events[session.session_id].append(("codex", (method, params)))
                 return
         if method == "thread/goal/cleared":
+            with self._state_lock:
+                self._codex_goal_routes.pop(thread_id, None)
             return
         if method == "thread/goal/updated":
             goal = params.get("goal")
             goal_turn_id = params.get("turnId")
-            if isinstance(goal, dict) and isinstance(goal_turn_id, str):
+            if isinstance(goal, dict):
                 status_key = str(goal.get("status") or "")
-                if status_key in {"paused", "blocked", "usageLimited", "budgetLimited", "complete"}:
+                if status_key == "complete":
+                    with self._state_lock:
+                        self._codex_goal_routes.pop(thread_id, None)
+                if isinstance(goal_turn_id, str) and status_key in {
+                    "paused", "blocked", "usageLimited", "budgetLimited", "complete"
+                }:
                     with self._state_lock:
                         has_view = (session.session_id, goal_turn_id) in self._turns
                     if has_view:
@@ -3620,11 +3692,11 @@ class GatewayApp:
                     if bot_key is not None:
                         self._codex_compaction_turns[(session.session_id, turn_id)] = bot_key
                 if bot_key is None:
-                    route = self.sessions.unfinished_route(session.session_id)
+                    route, user_id = self._codex_turn_route(session)
                     if route and route not in self._telegrams:
                         LOGGER.warning("Original Bot unavailable for late Codex notification")
                         return
-                    view = self._register_turn(session, turn_id, route)
+                    view = self._register_turn(session, turn_id, route, user_id=user_id)
                     # Also covers an accepted turn whose start response was lost.
                     if self.sessions.get_in_flight(session.session_id) != turn_id:
                         self.sessions.set_in_flight(session.session_id, session.chat_id, turn_id, view.bot_key)
