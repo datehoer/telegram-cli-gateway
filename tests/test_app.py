@@ -3364,6 +3364,90 @@ class GatewayEventTests(unittest.TestCase):
                 f"{session.label} is running and its queue is paused (queued as #4). Check /tasks, then /drain {session.session_id} once it finishes.",
             )
 
+    def test_goal_review_edge_cases_recovery_unconfigured_bot_long_objective_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project, auto_resume=True)
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-review"
+            )
+            sent: list[str] = []
+            app._send = lambda _chat, text, *_a, **_kw: sent.append(text)  # type: ignore[method-assign]
+
+            # 1. If Codex natively resumed an active goal turn during _prepare_sessions,
+            # _recover_interrupted_turns must not overwrite STATE_WORKING or enqueue RESUME_PROMPT.
+            app.sessions.set_in_flight(session.session_id, 1, "turn-old", "default")
+            app._on_codex_notification(
+                "turn/started", {"threadId": "thread-review", "turn": {"id": "turn-live"}}
+            )
+            self.assertEqual(app._session_states.get(session.session_id), STATE_WORKING)
+            app._recover_interrupted_turns()
+            self.assertEqual(app._session_states.get(session.session_id), STATE_WORKING)
+            self.assertEqual(sent, [])
+            self.assertEqual(app._queues, {})
+
+            # Finish the live turn to test the remaining edge cases cleanly.
+            app._on_codex_notification(
+                "turn/completed",
+                {"threadId": "thread-review", "turn": {"id": "turn-live", "status": "completed"}},
+            )
+
+            # 2. Late Codex events for an unconfigured bot route must not fall back to default.
+            app.sessions.set_in_flight(session.session_id, 1, "turn-removed-bot", "removed-bot")
+            app._on_codex_notification(
+                "turn/started",
+                {"threadId": "thread-review", "turn": {"id": "turn-removed-bot"}},
+            )
+            app._on_codex_notification(
+                "item/agentMessage/delta",
+                {"threadId": "thread-review", "turnId": "turn-removed-bot", "itemId": "m1", "delta": "hi"},
+            )
+            self.assertNotIn((session.session_id, "turn-removed-bot"), app._turns)
+            app.sessions.clear_in_flight(session.session_id)
+            app._codex_active_turns.pop("thread-review", None)
+
+            # 3. Very long goal objectives stay safely under Telegram's 4096-char edit limit.
+            long_objective = "x" * 5000
+            card_text, _markup = app._goal_view(
+                session, {"status": "active", "objective": long_objective}
+            )
+            self.assertLess(len(card_text), 3500)
+            self.assertIn("…", card_text)
+
+            # 4. /clear drops the archived thread's cached goal route.
+            app._codex_goal_routes["thread-review"] = ("default", 1)
+            app.codex.start_thread = lambda _cwd, model=None: "thread-new"  # type: ignore[method-assign]
+            app.codex.archive_thread = lambda _tid: None  # type: ignore[method-assign]
+            app._clear_session_locked(1, session)
+            self.assertNotIn("thread-review", app._codex_goal_routes)
+
+            # 5. Archived session is rejected in _handle_goal_command.
+            app.sessions.set_archived(session.session_id, True)
+            sent.clear()
+            app._handle_goal_command(1, session, "pause")
+            self.assertEqual(sent, ["Session expired"])
+
+            # 6. Disabled Codex CLI is rejected by both /goal and goal inline callbacks.
+            disabled_app = self.make_app(project, enabled_clis=("pi",))
+            codex_session = disabled_app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-disabled"
+            )
+            disabled_sent: list[str] = []
+            disabled_answered: list[str] = []
+            disabled_app._send = lambda _chat, text, *_a, **_kw: disabled_sent.append(text)  # type: ignore[method-assign]
+            disabled_app.telegram.answer_callback_query = lambda _qid, text="": disabled_answered.append(text)  # type: ignore[method-assign]
+            disabled_app.handle_update(text_update(1, 1, "/goal ship it"))
+            self.assertEqual(disabled_sent, ["codex is not enabled for this bot; create a session with an enabled CLI."])
+            disabled_app.handle_update({
+                "callback_query": {
+                    "id": "q-disabled",
+                    "from": {"id": 1},
+                    "data": f"goalresume:{codex_session.session_id}",
+                    "message": {"message_id": 60, "chat": {"id": 1, "type": "private"}},
+                }
+            })
+            self.assertEqual(disabled_answered, ["Session expired"])
+
 
 
 if __name__ == "__main__":

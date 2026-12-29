@@ -1648,6 +1648,8 @@ class GatewayApp:
             )
         ]
         objective = str(goal.get("objective") or "").strip()
+        if len(objective) > 3000:
+            objective = objective[:2999].rstrip() + "…"
         if objective:
             lines.append(tr("Objective: {objective}", objective=objective))
         progress_parts: list[str] = []
@@ -1731,7 +1733,12 @@ class GatewayApp:
     def _handle_goal_command(self, chat_id: int, session: CliSession, arg: str) -> None:
         refreshed = self.sessions.get(session.session_id) or session
         thread_id = refreshed.external_id
-        if refreshed.backend != "codex-app-server" or not thread_id:
+        if (
+            refreshed.archived
+            or refreshed.cli not in self.config.enabled_clis
+            or refreshed.backend != "codex-app-server"
+            or not thread_id
+        ):
             self._send(chat_id, tr("Session expired"))
             return
         subcommand = arg.lower()
@@ -1995,6 +2002,7 @@ class GatewayApp:
                 not session
                 or session.chat_id != chat_id
                 or session.archived
+                or session.cli not in self.config.enabled_clis
                 or session.backend != "codex-app-server"
                 or not session.external_id
             ):
@@ -2499,6 +2507,8 @@ class GatewayApp:
                 self.codex.archive_thread(old_thread)
             except CodexBackendError:
                 LOGGER.warning("could not archive old Codex thread %s", old_thread)
+            with self._state_lock:
+                self._codex_goal_routes.pop(old_thread, None)
             self.sessions.update_backend(session.session_id, "codex-app-server", thread_id)
             self._reset_session_result(session)
             self._send(chat_id, tr("{session} started a new conversation (the old thread was archived).", session=session.label))
@@ -3263,7 +3273,8 @@ class GatewayApp:
                 if session.backend == "codex-app-server":
                     route, user_id = self._codex_turn_route(session)
                     if route and route not in self._telegrams:
-                        route = None
+                        LOGGER.warning("Original Bot unavailable for late Codex notification")
+                        return False
                 view = self._register_turn(session, turn_id, route, user_id=user_id)
         with self._state_lock:
             if kind == "delta" and isinstance(data, str):
@@ -3468,6 +3479,10 @@ class GatewayApp:
                 continue
             session = self.sessions.get(session_id)
             if session and (session.archived or session.cli not in self.config.enabled_clis):
+                continue
+            if session and self._session_is_busy(session):
+                # Codex can resume an active thread goal natively during _prepare_sessions;
+                # do not overwrite STATE_WORKING or enqueue a duplicate recovery prompt.
                 continue
             label = session.label if session else session_id
             resume_failed = self._session_states.get(session_id) == STATE_FAILED
