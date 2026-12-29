@@ -3322,6 +3322,48 @@ class GatewayEventTests(unittest.TestCase):
             app._dispatch_update("worker", text_update(3, 3, "/goal Another objective"))
             self.assertNotIn("thread-goal-worker", app._codex_goal_routes)
 
+    def test_paused_queue_notice_distinguishes_idle_and_running_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-paused"
+            )
+            sent: list[str] = []
+            app._send = lambda _chat, text, *_a, **_kw: sent.append(text)  # type: ignore[method-assign]
+
+            # Idle session with a paused queue must not claim the session is running.
+            app._paused_queues.add(session.session_id)
+            app._enqueue(session, PendingInput(1, "old prompt", (), "default", 1))
+            app.handle_update(text_update(1, 1, "new prompt"))
+            self.assertEqual(
+                sent[-1],
+                f"{session.label}'s queue is paused (queued as #2). Check /tasks, then /drain {session.session_id} or clear the queue.",
+            )
+
+            # Attachment on an idle paused queue also reports the paused state clearly.
+            app.handle_update({
+                "update_id": 2,
+                "message": {
+                    "message_id": 2,
+                    "from": {"id": 1},
+                    "chat": {"id": 1, "type": "private"},
+                    "document": {"file_id": "doc-1", "file_name": "notes.txt"},
+                },
+            })
+            self.assertEqual(
+                sent[-1],
+                f"{session.label}'s queue is paused (queued as #3). Check /tasks, then /drain {session.session_id} or clear the queue.",
+            )
+
+            # Busy session with a paused queue states both facts instead of implying auto-drain.
+            app._codex_active_turns["thread-paused"] = "turn-busy"
+            app.handle_update(text_update(3, 3, "while running"))
+            self.assertEqual(
+                sent[-1],
+                f"{session.label} is running and its queue is paused (queued as #4). Check /tasks, then /drain {session.session_id} once it finishes.",
+            )
+
 
 
 if __name__ == "__main__":

@@ -427,6 +427,8 @@ Size {size:.1f} MiB / limit {limit:.0f} MiB""": "产物超过 Telegram 发送上
     "The added request was not confirmed, so it was not resent to avoid running it twice. Check the current task output.": "追加请求的结果尚未确认，为避免重复执行，未自动重发。请查看当前任务输出。",
     "{session}'s queue is full (at most {limit}).": "{session} 的等待队列已满（最多 {limit} 条）。",
     "{session} is running; queued as #{position}.": "{session} 正在运行；已加入队列（第 {position} 条）。",
+    "{session}'s queue is paused (queued as #{position}). Check /tasks, then /drain {id} or clear the queue.": "{session} 的队列已暂停（排第 {position} 条）。请先检查 /tasks，再用 /drain {id} 继续或清空队列。",
+    "{session} is running and its queue is paused (queued as #{position}). Check /tasks, then /drain {id} once it finishes.": "{session} 正在运行，且队列已暂停（排第 {position} 条）。请先检查 /tasks，待结束后用 /drain {id} 继续。",
     "{cli} is not enabled for this bot, so the task cannot start.": "此 Bot 未启用 {cli}，不能启动任务。",
     "Unsupported session backend: {backend}": "不支持的会话后端：{backend}",
     "Could not send: {error}": "发送失败：{error}",

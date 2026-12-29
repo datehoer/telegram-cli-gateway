@@ -2962,6 +2962,28 @@ class GatewayApp:
                 with self._state_lock:
                     self._drain_threads.pop(session.session_id, None)
 
+    @staticmethod
+    def _queued_notice(session: CliSession, position: int, *, busy: bool, paused: bool) -> str:
+        if paused and not busy:
+            return tr(
+                "{session}'s queue is paused (queued as #{position}). Check /tasks, then /drain {id} or clear the queue.",
+                session=session.label,
+                position=position,
+                id=session.session_id,
+            )
+        if paused:
+            return tr(
+                "{session} is running and its queue is paused (queued as #{position}). Check /tasks, then /drain {id} once it finishes.",
+                session=session.label,
+                position=position,
+                id=session.session_id,
+            )
+        return tr(
+            "{session} is running; queued as #{position}.",
+            session=session.label,
+            position=position,
+        )
+
     def _start_session_turn(
         self,
         chat_id: int,
@@ -2975,8 +2997,9 @@ class GatewayApp:
         with self._state_lock:
             draining = self._drain_threads.get(session.session_id) == threading.get_ident()
             if not draining:
-                if (self._session_is_busy_locked(session) or session.session_id in self._receiving
-                        or (session.session_id in self._paused_queues and not resuming)):
+                busy = self._session_is_busy_locked(session) or session.session_id in self._receiving
+                paused = session.session_id in self._paused_queues and not resuming
+                if busy or paused:
                     pending = PendingInput(
                         chat_id,
                         text,
@@ -2990,8 +3013,8 @@ class GatewayApp:
                             tr("{session}'s queue is full (at most {limit}).", session=session.label, limit=MAX_PENDING_INPUTS_PER_SESSION)
                         )
                     else:
-                        queued_notice = (
-                            tr("{session} is running; queued as #{position}.", session=session.label, position=position)
+                        queued_notice = self._queued_notice(
+                            session, position, busy=busy, paused=paused
                         )
                 else:
                     self._turn_claims.add(session.session_id)
@@ -5488,11 +5511,13 @@ class GatewayApp:
             pending = PendingInput(chat_id, prompt, (), self._active_bot_key(), user_id, tuple(items))
             with self._state_lock:
                 position = self._enqueue(session, pending) if items else None
-                if position == 1 and session.session_id not in self._paused_queues:
+                paused = session.session_id in self._paused_queues
+                busy = self._session_is_busy_locked(session) or session.session_id in self._receiving
+                if position == 1 and not paused:
                     self._begin_download(session, pending)
                     return
             if position:
-                self._send(chat_id, tr("{session} is running; queued as #{position}.", session=session.label, position=position))
+                self._send(chat_id, self._queued_notice(session, position, busy=busy, paused=paused))
             elif not items:
                 self._send(chat_id, tr("Could not recognize this attachment."))
             else:
