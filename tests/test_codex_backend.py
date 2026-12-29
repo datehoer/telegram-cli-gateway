@@ -137,6 +137,57 @@ class CodexAppServerIntegrationTests(unittest.TestCase):
         finally:
             server.close()
 
+    def test_cleared_thread_without_rollout_is_reinitialized_across_real_server_restart(self) -> None:
+        from cli_telegram_gateway.app import GatewayApp, STATE_FAILED
+        from cli_telegram_gateway.config import Config
+
+        codex_bin = shutil.which("codex") or "codex"
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            config = Config(
+                project_dir=project,
+                bot_token="123:test",
+                allowed_user_ids=frozenset({1}),
+                allow_groups=False,
+                allowed_roots=(project,),
+                default_workdir=project,
+                cli_commands={
+                    "claude": ("claude",),
+                    "codex": (codex_bin,),
+                    "grok": ("grok",),
+                    "pi": ("pi",),
+                },
+                enabled_clis=("codex",),
+                poll_timeout=1,
+            )
+            app = GatewayApp(config)
+            app._send = lambda *_a, **_kw: None  # type: ignore[method-assign]
+            try:
+                app.codex.start()
+                initial_tid = app.codex.start_thread(str(project))
+                session = app.sessions.create_virtual(
+                    "codex", project, 1, "codex-app-server", initial_tid
+                )
+                app._clear_session_locked(1, session)
+                cleared = app.sessions.get(session.session_id)
+                assert cleared is not None and cleared.external_id is not None
+                cleared_tid = cleared.external_id
+                self.assertNotEqual(cleared_tid, initial_tid)
+
+                # Restart the real codex app-server before any turn writes a rollout file.
+                app.codex.close()
+                app.codex.start()
+                app._prepare_sessions()
+
+                restarted = app.sessions.get(session.session_id)
+                assert restarted is not None and restarted.external_id is not None
+                self.assertNotEqual(restarted.external_id, cleared_tid)
+                self.assertNotEqual(app._session_states.get(session.session_id), STATE_FAILED)
+                # Verify the new thread is genuinely registered in the restarted codex app-server.
+                self.assertIsNone(app.codex.get_goal(restarted.external_id, timeout=5))
+            finally:
+                app.codex.close()
+
 
 if __name__ == "__main__":
     unittest.main()

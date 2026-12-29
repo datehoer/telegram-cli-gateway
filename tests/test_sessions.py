@@ -134,6 +134,40 @@ class SessionStateTests(unittest.TestCase):
             restored = self.make_manager(project).get(session.session_id)
             self.assertIsNone(restored.last_completed_message_id)  # type: ignore[union-attr]
 
+    def test_update_backend_resets_turn_count_only_when_replacing_existing_external_id(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            manager = SessionManager(
+                Config(
+                    project_dir=project,
+                    bot_token="test",
+                    allowed_user_ids=frozenset({1}),
+                    allow_groups=False,
+                    allowed_roots=(project,),
+                    default_workdir=project,
+                    cli_commands={"codex": ("codex",), "dsh": ("dsh",)},
+                    poll_timeout=1,
+                )
+            )
+            codex = manager.create_virtual("codex", project, 1, "codex-app-server", "thread-1")
+            manager.increment_turn_count(codex.session_id)
+            manager.increment_turn_count(codex.session_id)
+            manager.update_usage(codex.session_id, "thread-1", {"context_tokens": 500})
+
+            same = manager.update_backend(codex.session_id, "codex-app-server", "thread-1")
+            self.assertEqual(same.turn_count, 2)
+            self.assertIsNotNone(same.usage)
+
+            cleared = manager.update_backend(codex.session_id, "codex-app-server", "thread-2")
+            self.assertEqual(cleared.turn_count, 0)
+            self.assertIsNone(cleared.usage)
+
+            dsh = manager.create_headless("dsh", project, 1)
+            self.assertIsNone(dsh.external_id)
+            manager.increment_turn_count(dsh.session_id)
+            bound = manager.update_backend(dsh.session_id, "headless-json", "dsh-native-1")
+            self.assertEqual(bound.turn_count, 1)
+
 
 class UsagePersistenceTests(unittest.TestCase):
     make_manager = SessionStateTests.make_manager

@@ -2276,16 +2276,17 @@ class GatewayApp:
                 failed: list[str] = []
                 for session in codex_sessions:
                     try:
-                        self.codex.resume_thread(
-                            session.external_id or "", model=self._effective_model(session)
-                        )
+                        self._resume_or_init_codex_session(session)
                     except CodexBackendError:
                         LOGGER.exception(
                             "could not resume Codex thread after reload: %s",
                             session.session_id,
                         )
+                        self._set_session_state(session.session_id, STATE_FAILED)
                         failed.append(session.label)
                     else:
+                        if not self.sessions.get_in_flight(session.session_id):
+                            self._set_session_state(session.session_id, STATE_IDLE)
                         resumed.append(session.label)
                 lines.append(tr("Codex backend restarted; resumed {count} sessions.", count=len(resumed)))
                 if failed:
@@ -2336,8 +2337,11 @@ class GatewayApp:
                             "could not resume AGY session after reload: %s",
                             session.session_id,
                         )
+                        self._set_session_state(session.session_id, STATE_FAILED)
                         agy_failed.append(session.label)
                     else:
+                        if not self.sessions.get_in_flight(session.session_id):
+                            self._set_session_state(session.session_id, STATE_IDLE)
                         agy_resumed.append(session.label)
                 lines.append(tr("AGY backend restarted; resumed {count} sessions.", count=len(agy_resumed)))
                 if agy_failed:
@@ -3037,11 +3041,14 @@ class GatewayApp:
             return
         with self._backend_reload_lock:
             try:
-                self._start_session_turn_locked(chat_id, session, text, attachments, bot_key)
+                self._start_session_turn_locked(
+                    chat_id, session, text, attachments, bot_key, resuming=resuming
+                )
             except Exception:
+                latest = self.sessions.get(session.session_id) or session
                 self._finish_turn(
-                    session,
-                    session.external_id if session.backend in {"codex-app-server", "agy-acp"} else None,
+                    latest,
+                    latest.external_id if latest.backend in {"codex-app-server", "agy-acp"} else None,
                     "starting",
                     drain_queue=False,
                 )
@@ -3054,6 +3061,8 @@ class GatewayApp:
         text: str,
         attachments: tuple[Attachment, ...] = (),
         bot_key: str | None = None,
+        *,
+        resuming: bool = False,
     ) -> None:
         bot_key = bot_key or self._active_bot_key()
         refreshed = self.sessions.get(session.session_id)
@@ -3084,6 +3093,8 @@ class GatewayApp:
         effort_label = self._effort_header_label(session)
         effective_model = self._effective_model(session)
         effective_effort = self._effective_effort(session)
+        prior_in_flight = self.sessions.get_in_flight(session.session_id)
+        had_prior_turn = resuming or prior_in_flight not in {None, "starting"}
         start_error: Exception | None = None
         try:
             with self._state_lock:
@@ -3093,17 +3104,41 @@ class GatewayApp:
                 self._starting_events[session.session_id] = []
                 self._interrupted_sessions.discard(session.session_id)
             if session.backend == "codex-app-server" and session.external_id:
+                old_thread_id = session.external_id
                 with self._state_lock:
-                    self._codex_active_turns[session.external_id] = "starting"
-                turn_id = self.codex.start_turn(
-                    session.external_id,
-                    text,
-                    attachments,
-                    model=effective_model,
-                    effort=effective_effort,
-                )
+                    self._codex_active_turns[old_thread_id] = "starting"
+                try:
+                    turn_id = self.codex.start_turn(
+                        old_thread_id,
+                        text,
+                        attachments,
+                        model=effective_model,
+                        effort=effective_effort,
+                    )
+                except CodexBackendError as exc:
+                    if exc.ambiguous or not self._is_missing_codex_thread(exc):
+                        raise
+                    session = self._resume_or_init_codex_session(
+                        session, allow_starting=not had_prior_turn
+                    )
+                    new_thread_id = session.external_id or old_thread_id
+                    if new_thread_id != old_thread_id:
+                        with self._state_lock:
+                            self._codex_active_turns.pop(old_thread_id, None)
+                            self._codex_active_turns[new_thread_id] = "starting"
+                    model_label = self._model_header_label(session)
+                    effort_label = self._effort_header_label(session)
+                    turn_id = self.codex.start_turn(
+                        new_thread_id,
+                        text,
+                        attachments,
+                        model=effective_model,
+                        effort=effective_effort,
+                    )
                 with self._state_lock:
                     self._codex_active_turns[session.external_id] = turn_id
+                self.sessions.increment_turn_count(session.session_id)
+                session = self.sessions.get(session.session_id) or session
                 self._register_turn(
                     session,
                     turn_id,
@@ -3737,6 +3772,7 @@ class GatewayApp:
                     view = self._register_turn(session, turn_id, route, user_id=user_id)
                     # Also covers an accepted turn whose start response was lost.
                     if self.sessions.get_in_flight(session.session_id) != turn_id:
+                        self.sessions.increment_turn_count(session.session_id)
                         self.sessions.set_in_flight(session.session_id, session.chat_id, turn_id, view.bot_key)
                     self._set_session_state(session.session_id, STATE_WORKING)
             return
@@ -5155,6 +5191,51 @@ class GatewayApp:
         self.telegram.download_file(file_id, destination, self.config.telegram_max_file_bytes)
         return Attachment(destination, safe_name, mime_type, is_image)
 
+    @staticmethod
+    def _is_missing_codex_rollout(error: CodexBackendError) -> bool:
+        return "no rollout found" in str(error).lower()
+
+    @staticmethod
+    def _is_missing_codex_thread(error: CodexBackendError) -> bool:
+        return "thread not found" in str(error).lower()
+
+    def _is_untouched_codex_session(
+        self, session: CliSession, *, allow_starting: bool = False
+    ) -> bool:
+        in_flight = self.sessions.get_in_flight(session.session_id)
+        allowed_in_flight = (None, "starting") if allow_starting else (None,)
+        return (
+            session.turn_count == 0
+            and not session.usage
+            and session.last_completed_message_id is None
+            and not session.last_completed_message_ids
+            and in_flight in allowed_in_flight
+        )
+
+    def _resume_or_init_codex_session(
+        self, session: CliSession, *, allow_starting: bool = False
+    ) -> CliSession:
+        """Resume a persisted Codex thread, or allocate a fresh in-memory thread
+        when an untouched session (/new or /clear) never materialized a rollout."""
+        thread_id = session.external_id or ""
+        effective_model = self._effective_model(session)
+        try:
+            self.codex.resume_thread(thread_id, model=effective_model)
+            return session
+        except CodexBackendError as exc:
+            if (
+                exc.ambiguous
+                or not self._is_missing_codex_rollout(exc)
+                or not self._is_untouched_codex_session(
+                    session, allow_starting=allow_starting
+                )
+            ):
+                raise
+        new_thread_id = self.codex.start_thread(session.cwd, model=effective_model)
+        return self.sessions.update_backend(
+            session.session_id, "codex-app-server", new_thread_id
+        )
+
     def _prepare_sessions(self) -> None:
         for session in self.sessions.all_sessions():
             if session.cli in self._offline_backends:
@@ -5168,7 +5249,7 @@ class GatewayApp:
                 and session.external_id
             ):
                 try:
-                    self.codex.resume_thread(session.external_id, model=self._effective_model(session))
+                    self._resume_or_init_codex_session(session)
                 except CodexBackendError:
                     LOGGER.exception("could not resume Codex thread for %s", session.session_id)
                     # A temporary resume error is not permission to discard the user's

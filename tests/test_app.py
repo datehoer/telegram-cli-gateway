@@ -3448,6 +3448,182 @@ class GatewayEventTests(unittest.TestCase):
             })
             self.assertEqual(disabled_answered, ["Session expired"])
 
+    def test_cleared_or_new_codex_session_survives_restart_and_reload_without_rollout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project, cli_default_models={"codex": "gpt-6.3-astra"})
+            session = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-initial"
+            )
+            sent: list[str] = []
+            app._send = lambda _chat, text, *_a, **_kw: sent.append(text)  # type: ignore[method-assign]
+            app.telegram.send_action = lambda _chat: None  # type: ignore[method-assign]
+
+            # Run a real turn first so turn_count, usage, and last_completed_message_id are populated.
+            app.codex.start_turn = lambda *_a, **_kw: "turn-old"  # type: ignore[method-assign]
+            app.handle_update(text_update(1, 1, "initial request"))
+            app.sessions.update_usage(session.session_id, "thread-initial", {"context_tokens": 1200})
+            app.sessions.set_last_completed_message(session.session_id, 77)
+            app._on_codex_notification(
+                "turn/completed",
+                {"threadId": "thread-initial", "turn": {"id": "turn-old", "status": "completed"}},
+            )
+            self.assertEqual(app.sessions.get(session.session_id).turn_count, 1)  # type: ignore[union-attr]
+
+            # /clear allocates an unmaterialized in-memory Codex thread and resets turn bookkeeping.
+            app.codex.start_thread = lambda _cwd, model=None, ephemeral=False: "thread-cleared"  # type: ignore[method-assign]
+            app.codex.archive_thread = lambda _tid: None  # type: ignore[method-assign]
+            app.handle_update(text_update(1, 2, "/clear"))
+            cleared = app.sessions.get(session.session_id)
+            assert cleared is not None
+            self.assertEqual(cleared.external_id, "thread-cleared")
+            self.assertEqual(cleared.turn_count, 0)
+            self.assertIsNone(cleared.usage)
+            self.assertIsNone(cleared.last_completed_message_id)
+
+            # Gateway restart before the first turn: Codex has no rollout file for thread-cleared.
+            allocated: list[tuple[str, str | None]] = []
+
+            def resume_after_restart(thread_id: str, model: str | None = None) -> None:
+                if thread_id == "thread-cleared":
+                    raise CodexBackendError(
+                        f"codex thread/resume failed: no rollout found for thread id {thread_id}"
+                    )
+
+            app.codex.resume_thread = resume_after_restart  # type: ignore[method-assign]
+            app.codex.start_thread = (  # type: ignore[method-assign]
+                lambda cwd, model=None, ephemeral=False: allocated.append((cwd, model)) or "thread-restarted"
+            )
+            app._prepare_sessions()
+
+            restarted = app.sessions.get(session.session_id)
+            assert restarted is not None
+            self.assertEqual(restarted.external_id, "thread-restarted")
+            self.assertEqual(allocated, [(str(project), "gpt-6.3-astra")])
+            self.assertNotEqual(app._session_states.get(session.session_id), STATE_FAILED)
+
+            # Sending the next message uses the re-initialized thread and succeeds.
+            started_turns: list[str] = []
+            app.codex.start_turn = (  # type: ignore[method-assign]
+                lambda thread_id, *_a, **_kw: started_turns.append(thread_id) or "turn-new"
+            )
+            sent.clear()
+            app.handle_update(text_update(1, 3, "fix fishking"))
+            self.assertEqual(started_turns, ["thread-restarted"])
+            self.assertEqual(sent, [])
+            self.assertEqual(app.sessions.get(session.session_id).turn_count, 1)  # type: ignore[union-attr]
+            app._on_codex_notification(
+                "turn/completed",
+                {"threadId": "thread-restarted", "turn": {"id": "turn-new", "status": "completed"}},
+            )
+
+            # /new codex followed by /reload before any turn also re-initializes cleanly.
+            app.codex.start_thread = lambda _cwd, model=None, ephemeral=False: "thread-brand-new"  # type: ignore[method-assign]
+            app.handle_update(text_update(1, 4, "/new codex"))
+            brand_new = app._current_session(1)
+            assert brand_new is not None and brand_new.session_id != session.session_id
+            app.codex.close = lambda: None  # type: ignore[method-assign]
+            app.codex.start = lambda: None  # type: ignore[method-assign]
+
+            def resume_on_reload(thread_id: str, model: str | None = None) -> None:
+                if thread_id == "thread-brand-new":
+                    raise CodexBackendError(
+                        f"codex thread/resume failed: no rollout found for thread id {thread_id}"
+                    )
+
+            app.codex.resume_thread = resume_on_reload  # type: ignore[method-assign]
+            app.codex.start_thread = lambda _cwd, model=None, ephemeral=False: "thread-after-reload"  # type: ignore[method-assign]
+            reload_msg = app._reload_cli_backends(1, brand_new.session_id)
+            self.assertEqual(reload_msg, "Codex backend restarted; resumed 2 sessions.")
+            self.assertEqual(
+                app.sessions.get(brand_new.session_id).external_id,  # type: ignore[union-attr]
+                "thread-after-reload",
+            )
+            self.assertEqual(app._session_states.get(brand_new.session_id), STATE_IDLE)
+
+    def test_codex_turn_start_recovers_missing_in_memory_thread_without_discarding_history(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            app = self.make_app(project)
+            sent: list[str] = []
+            app._send = lambda _chat, text, *_a, **_kw: sent.append(text)  # type: ignore[method-assign]
+            app.telegram.send_action = lambda _chat: None  # type: ignore[method-assign]
+
+            # 1. Existing session with history whose startup resume failed transiently:
+            # turn/start gets "thread not found", resumes on demand, and preserves external_id.
+            with_history = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-with-history"
+            )
+            app.sessions.increment_turn_count(with_history.session_id)
+            app._set_session_state(with_history.session_id, STATE_FAILED)
+            loaded: set[str] = set()
+            app.codex.resume_thread = lambda tid, model=None: loaded.add(tid)  # type: ignore[method-assign]
+            app.codex.start_thread = (  # type: ignore[method-assign]
+                lambda *_a, **_kw: self.fail("must not replace existing session context")
+            )
+
+            def start_turn_after_resume(tid: str, *_a: object, **_kw: object) -> str:
+                if tid not in loaded:
+                    raise CodexBackendError(f"codex turn/start failed: thread not found: {tid}")
+                return "turn-resumed"
+
+            app.codex.start_turn = start_turn_after_resume  # type: ignore[method-assign]
+            app._send_to_session(1, with_history, "continue")
+            self.assertEqual(loaded, {"thread-with-history"})
+            self.assertEqual(
+                app.sessions.get(with_history.session_id).external_id,  # type: ignore[union-attr]
+                "thread-with-history",
+            )
+            self.assertEqual(app._codex_active_turns.get("thread-with-history"), "turn-resumed")
+            app._on_codex_notification(
+                "turn/completed",
+                {"threadId": "thread-with-history", "turn": {"id": "turn-resumed", "status": "completed"}},
+            )
+
+            # 2. Untouched session whose thread was never loaded: allocates a fresh thread on demand.
+            untouched = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-unmaterialized"
+            )
+            app.codex.resume_thread = lambda tid, model=None: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                CodexBackendError(f"codex thread/resume failed: no rollout found for thread id {tid}")
+            )
+            app.codex.start_thread = (  # type: ignore[method-assign]
+                lambda _cwd, model=None, ephemeral=False: loaded.add("thread-materialized") or "thread-materialized"
+            )
+            app._send_to_session(1, untouched, "hello")
+            self.assertNotIn("thread-unmaterialized", app._codex_active_turns)
+            self.assertEqual(app._codex_active_turns.get("thread-materialized"), "turn-resumed")
+            self.assertEqual(
+                app.sessions.get(untouched.session_id).external_id,  # type: ignore[union-attr]
+                "thread-materialized",
+            )
+            app._on_codex_notification(
+                "turn/completed",
+                {"threadId": "thread-materialized", "turn": {"id": "turn-resumed", "status": "completed"}},
+            )
+
+            # 3. Session with prior history whose rollout file is missing on disk:
+            # must NOT discard external_id or silently start a fresh thread.
+            missing_disk = app.sessions.create_virtual(
+                "codex", project, 1, "codex-app-server", "thread-missing-rollout"
+            )
+            app.sessions.update_usage(
+                missing_disk.session_id, "thread-missing-rollout", {"context_tokens": 800}
+            )
+            app.codex.start_thread = (  # type: ignore[method-assign]
+                lambda *_a, **_kw: self.fail("must not replace missing history with empty thread")
+            )
+            sent.clear()
+            app._send_to_session(1, missing_disk, "hello")
+            self.assertEqual(
+                app.sessions.get(missing_disk.session_id).external_id,  # type: ignore[union-attr]
+                "thread-missing-rollout",
+            )
+            self.assertNotIn("thread-missing-rollout", app._codex_active_turns)
+            self.assertIsNone(app.sessions.get_in_flight(missing_disk.session_id))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("no rollout found", sent[0])
+
 
 
 if __name__ == "__main__":

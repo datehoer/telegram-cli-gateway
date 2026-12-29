@@ -240,6 +240,8 @@ class SessionManager:
                 raise SessionError(f"session not found: {session_id}")
             session.backend = backend
             if session.external_id != external_id:
+                if session.external_id is not None:
+                    session.turn_count = 0
                 session.usage = None
             session.external_id = external_id
             session.tmux_name = ""
