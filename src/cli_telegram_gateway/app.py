@@ -742,18 +742,14 @@ class GatewayApp:
                 return
             sid = session.session_id
             with self._state_lock:
-                queue = self._queues.get(sid, ())
-                safe = (sid in self._paused_queues and queue and not self._session_is_busy_locked(session)
-                        and not self.sessions.get_in_flight(sid) and session.cli in self.config.enabled_clis
-                        and all(item.bot_key in self._telegrams and item.user_id in self.config.allowed_user_ids
-                                and item.chat_id == chat_id for item in queue))
-                if safe:
+                blocker = self._drain_blocker_locked(session, chat_id)
+                if not blocker:
                     self._paused_queues.remove(sid)
                     self._turn_claims.add(sid)
-            if safe:
-                self._run_in_background("drain", self._start_next_queued, session)
+            if blocker:
+                self._send(chat_id, blocker)
             else:
-                self._send(chat_id, tr("Queue unavailable. Check /tasks and resolve any /resume or /cancel first."))
+                self._run_in_background("drain", self._start_next_queued, session)
             return
         if command == "new":
             args = self._parse_args(chat_id, raw_args)
@@ -856,7 +852,8 @@ class GatewayApp:
             if self._session_is_busy(session):
                 self._send(chat_id, tr("{session} is running; there is nothing to resume.", session=session.label))
                 return
-            if not self.sessions.get_in_flight(session.session_id):
+            interrupted = self.sessions.get_in_flight(session.session_id)
+            if not interrupted:
                 self._send(chat_id, tr("{session} has no task to resume.", session=session.label))
                 return
             if session.cli == "agy" and not session.external_id:
@@ -866,7 +863,7 @@ class GatewayApp:
                 self._send(chat_id, tr("DSH was interrupted before saving a native session ID. Use /cancel, then send a new task."))
                 return
             self._send(chat_id, tr("Resuming {session}'s task…", session=session.label))
-            self._start_session_turn(chat_id, session, RESUME_PROMPT, resuming=True)
+            self._start_session_turn(chat_id, session, RESUME_PROMPT, resume_turn_id=interrupted)
             return
         if command == "cancel":
             target = raw_args.strip()
@@ -1184,6 +1181,28 @@ class GatewayApp:
             lines.append(tr("Running /{command}", command=run.command.command))
         text = "\n".join(lines) if found else tr("No tasks are running or queued.")
         return text, {"inline_keyboard": buttons}
+
+    def _drain_blocker_locked(self, session: CliSession, chat_id: int) -> str | None:
+        sid = session.session_id
+        queue = self._queues.get(sid)
+        if not queue:
+            return tr("The queue for {id} is empty.", id=sid)
+        if sid not in self._paused_queues:
+            return tr("The queue for {id} is not paused.", id=sid)
+        if self._session_is_busy_locked(session) or sid in self._receiving:
+            return tr("{id} is busy. Try /drain {id} when it finishes.", id=sid)
+        if self.sessions.get_in_flight(sid):
+            return tr("Check native history · /resume {id} or /cancel {id}", id=sid)
+        if session.cli not in self.config.enabled_clis:
+            return tr("{cli} is not enabled for this bot, so the task cannot start.", cli=session.cli)
+        for position, item in enumerate(queue, 1):
+            if item.bot_key not in self._telegrams:
+                return tr("Queued message #{n} came from a Bot that is no longer configured.", n=position)
+            if item.user_id not in self.config.allowed_user_ids:
+                return tr("The sender of queued message #{n} is missing or no longer authorized.", n=position)
+            if item.chat_id != chat_id:
+                return tr("Queued message #{n} belongs to a different chat.", n=position)
+        return None
 
     def _clear_queue(self, session_id: str) -> int:
         with self._state_lock:
@@ -3005,14 +3024,20 @@ class GatewayApp:
         text: str,
         attachments: tuple[Attachment, ...] = (),
         bot_key: str | None = None,
-        *, resuming: bool = False,
+        *, resume_turn_id: str | None = None,
     ) -> None:
         queued_notice: str | None = None
         with self._state_lock:
             draining = self._drain_threads.get(session.session_id) == threading.get_ident()
             if not draining:
                 busy = self._session_is_busy_locked(session) or session.session_id in self._receiving
-                paused = session.session_id in self._paused_queues and not resuming
+                # A native goal can start (and even finish) while the resume notice is sent.
+                # Recovery is conditional on the original turn and must never become user input.
+                if resume_turn_id is not None and (
+                    busy or self.sessions.get_in_flight(session.session_id) != resume_turn_id
+                ):
+                    return
+                paused = session.session_id in self._paused_queues and resume_turn_id is None
                 if busy or paused:
                     pending = PendingInput(
                         chat_id,
@@ -3042,7 +3067,7 @@ class GatewayApp:
         with self._backend_reload_lock:
             try:
                 self._start_session_turn_locked(
-                    chat_id, session, text, attachments, bot_key, resuming=resuming
+                    chat_id, session, text, attachments, bot_key, resume_turn_id=resume_turn_id
                 )
             except Exception:
                 latest = self.sessions.get(session.session_id) or session
@@ -3062,7 +3087,7 @@ class GatewayApp:
         attachments: tuple[Attachment, ...] = (),
         bot_key: str | None = None,
         *,
-        resuming: bool = False,
+        resume_turn_id: str | None = None,
     ) -> None:
         bot_key = bot_key or self._active_bot_key()
         refreshed = self.sessions.get(session.session_id)
@@ -3094,10 +3119,23 @@ class GatewayApp:
         effective_model = self._effective_model(session)
         effective_effort = self._effective_effort(session)
         prior_in_flight = self.sessions.get_in_flight(session.session_id)
-        had_prior_turn = resuming or prior_in_flight not in {None, "starting"}
+        had_prior_turn = resume_turn_id is not None or prior_in_flight not in {None, "starting"}
         start_error: Exception | None = None
         try:
             with self._state_lock:
+                # send_action and backend reload can also yield to a native turn.
+                if resume_turn_id is not None and (
+                    self.sessions.get_in_flight(session.session_id) != resume_turn_id
+                    or (session.backend == "codex-app-server"
+                        and self._codex_active_turns.get(session.external_id) != "starting")
+                ):
+                    self._turn_claims.discard(session.session_id)
+                    active = (self._agy_active_turns if session.backend == "agy-acp"
+                              else self._codex_active_turns)
+                    if (session.backend in {"codex-app-server", "agy-acp"} and session.external_id
+                            and active.get(session.external_id) == "starting"):
+                        active.pop(session.external_id)
+                    return
                 self._save_queue(session.session_id, {
                     "chat_id": chat_id, "turn_id": "starting", "bot_key": bot_key,
                 })
@@ -3495,8 +3533,24 @@ class GatewayApp:
             elif item["sending"] or not self._restore_delivery(key, item):
                 self._send(item["chat"], tr("Delivery uncertain for {id}. Check /outbox before resending.", id=key), item["bot"])
         for sid in list(self._paused_queues):
-            queue = self._queues.get(sid)
-            if queue and queue[0].bot_key in self._telegrams and self._trusted_chat(queue[0].chat_id):
+            # Legacy releases could queue a senderless automatic resume. Remove this
+            # migration once no pre-fix queues remain. Never authorize a missing sender.
+            with self._state_lock:
+                queue = self._queues.get(sid)
+                if not queue:
+                    continue
+                kept = deque(item for item in queue if not (
+                    item.user_id == 0 and item.text == RESUME_PROMPT
+                    and not item.attachments and not item.media
+                ))
+                if len(kept) != len(queue):
+                    LOGGER.info("Removed stale automatic recovery input for %s", sid)
+                    if not kept:
+                        self._clear_queue(sid)
+                        continue
+                    self._queues[sid] = queue = kept
+                    self._save_queue(sid)
+            if queue[0].bot_key in self._telegrams and self._trusted_chat(queue[0].chat_id):
                 self._send(queue[0].chat_id, tr("Saved queue paused: {count}. Check /tasks, then /drain {id}.",
                                                count=len(queue), id=sid), queue[0].bot_key)
 
@@ -3505,8 +3559,8 @@ class GatewayApp:
 
         Tasks the user interrupted cleared in_flight at the time, so only unexpected
         interruptions remain (gateway restart or shutdown, killed processes). By default the
-        user decides with /resume or /cancel; AUTO_RESUME=true resumes right away through
-        the headless resume mode of the same session.
+        user decides with /resume or /cancel. Automatic recovery skips paused queues
+        and defers to native Codex goals.
         """
         for session_id, chat_id, turn_id, bot_key in self.sessions.stale_in_flight_routes():
             if bot_key not in self._telegrams or not self._trusted_chat(chat_id):
@@ -3515,14 +3569,16 @@ class GatewayApp:
             session = self.sessions.get(session_id)
             if session and (session.archived or session.cli not in self.config.enabled_clis):
                 continue
-            if session and self._session_is_busy(session):
-                # Codex can resume an active thread goal natively during _prepare_sessions;
-                # do not overwrite STATE_WORKING or enqueue a duplicate recovery prompt.
-                continue
             label = session.label if session else session_id
-            resume_failed = self._session_states.get(session_id) == STATE_FAILED
-            if session:
-                self._set_session_state(session_id, STATE_INTERRUPTED)
+            with self._state_lock:
+                if (
+                    (session and self._session_is_busy_locked(session))
+                    or self.sessions.get_in_flight(session_id) != turn_id
+                ):
+                    continue
+                resume_failed = self._session_states.get(session_id) == STATE_FAILED
+                if session:
+                    self._session_states[session_id] = STATE_INTERRUPTED
             if session and session.cli == "agy" and not session.external_id:
                 self._send(chat_id, tr("AGY was interrupted before saving a conversation ID. Use /cancel, then send a new task."), bot_key)
                 continue
@@ -3532,7 +3588,23 @@ class GatewayApp:
             if turn_id == "starting" or session and session.cli in self._offline_backends:
                 self._send(chat_id, tr("Start unconfirmed for {id}. Check the native session before /resume or /cancel.", id=session_id), bot_key)
                 continue
-            if self.config.auto_resume and session and not resume_failed and session_id not in self._paused_queues:
+            auto = self.config.auto_resume and not resume_failed and session_id not in self._paused_queues
+            if auto and session and session.backend == "codex-app-server" and session.external_id:
+                # A restored goal can be active before its first turn/started arrives.
+                try:
+                    goal = self.codex.get_goal(session.external_id, timeout=5)
+                    auto = not goal or goal.get("status") != "active"
+                except CodexBackendError:
+                    auto = False  # Keep the interrupted turn for explicit recovery.
+                if self._session_is_busy(session) or self.sessions.get_in_flight(session_id) != turn_id:
+                    continue
+                if not auto:
+                    self._send(chat_id, tr(
+                        "Automatic recovery skipped for {id}. Check /goal and /tasks before using /resume or /cancel.",
+                        id=session_id,
+                    ), bot_key)
+                    continue
+            if auto and session:
                 with self._bot_scope(bot_key):
                     self._send(
                         chat_id,
@@ -3542,7 +3614,7 @@ class GatewayApp:
                             session=label,
                         ),
                     )
-                    self._start_session_turn(chat_id, session, RESUME_PROMPT)
+                    self._start_session_turn(chat_id, session, RESUME_PROMPT, resume_turn_id=turn_id)
             else:
                 with self._bot_scope(bot_key):
                     self._send(
@@ -3717,6 +3789,28 @@ class GatewayApp:
             if session.session_id in self._starting_events:
                 self._starting_events[session.session_id].append(("codex", (method, params)))
                 return
+            if method == "turn/started":
+                turn = params.get("turn")
+                turn_id = turn.get("id") if isinstance(turn, dict) else None
+                if not isinstance(turn_id, str):
+                    return
+                self._codex_active_turns[thread_id] = turn_id
+                bot_key = self._pending_codex_compactions.pop(thread_id, None)
+                if bot_key is not None:
+                    self._codex_compaction_turns[(session.session_id, turn_id)] = bot_key
+                    return
+        if method == "turn/started":
+            route, user_id = self._codex_turn_route(session)
+            if route and route not in self._telegrams:
+                LOGGER.warning("Original Bot unavailable for late Codex notification")
+                return
+            view = self._register_turn(session, turn_id, route, user_id=user_id)
+            # Also covers an accepted turn whose start response was lost.
+            if self.sessions.get_in_flight(session.session_id) != turn_id:
+                self.sessions.increment_turn_count(session.session_id)
+                self.sessions.set_in_flight(session.session_id, session.chat_id, turn_id, view.bot_key)
+            self._set_session_state(session.session_id, STATE_WORKING)
+            return
         if method == "thread/goal/cleared":
             with self._state_lock:
                 self._codex_goal_routes.pop(thread_id, None)
@@ -3754,27 +3848,6 @@ class GatewayApp:
             else:
                 self._set_session_state(session.session_id, STATE_FAILED)
             self._finish_turn(session, thread_id, turn_id, drain_queue=False)
-            return
-        if method == "turn/started":
-            turn = params.get("turn")
-            turn_id = turn.get("id") if isinstance(turn, dict) else None
-            if isinstance(turn_id, str):
-                with self._state_lock:
-                    self._codex_active_turns[thread_id] = turn_id
-                    bot_key = self._pending_codex_compactions.pop(thread_id, None)
-                    if bot_key is not None:
-                        self._codex_compaction_turns[(session.session_id, turn_id)] = bot_key
-                if bot_key is None:
-                    route, user_id = self._codex_turn_route(session)
-                    if route and route not in self._telegrams:
-                        LOGGER.warning("Original Bot unavailable for late Codex notification")
-                        return
-                    view = self._register_turn(session, turn_id, route, user_id=user_id)
-                    # Also covers an accepted turn whose start response was lost.
-                    if self.sessions.get_in_flight(session.session_id) != turn_id:
-                        self.sessions.increment_turn_count(session.session_id)
-                        self.sessions.set_in_flight(session.session_id, session.chat_id, turn_id, view.bot_key)
-                    self._set_session_state(session.session_id, STATE_WORKING)
             return
         turn_id = params.get("turnId")
         if not isinstance(turn_id, str):

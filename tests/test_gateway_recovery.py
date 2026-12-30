@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import test_app
 
 from cli_telegram_gateway.agy_backend import AgyBackendError
-from cli_telegram_gateway.app import GatewayApp
+from cli_telegram_gateway.app import GatewayApp, PendingInput, RESUME_PROMPT
 from cli_telegram_gateway.codex_backend import CodexBackendError
 from cli_telegram_gateway.diagnostics import agy_quota, dsh_model, safe_preview
 from cli_telegram_gateway.telegram import TelegramError
@@ -84,6 +84,117 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(app.headless.start_turn.call_args.args[1], "second")
         self.assertEqual(app.sessions.unfinished_route(self.sid), "other")
         self.assertFalse(self.restart()._queues)
+
+    def test_native_goal_wins_during_recovery_without_queue_or_replay(self):
+        session = self.app.sessions.create_virtual(
+            "codex", self.root, 1, "codex-app-server", "thread", "other"
+        )
+        sid = session.session_id
+        for phase in ("notice", "typing", "completed", "manual"):
+            with self.subTest(phase=phase):
+                app = self.restart()
+                app.sessions.set_in_flight(sid, 1, "old", "other")
+                app.codex.get_goal = Mock(return_value=None)
+
+                def native_start(*args, **kwargs):
+                    app._on_codex_notification("turn/started", {
+                        "threadId": "thread", "turn": {"id": phase}
+                    })
+                    if phase == "completed":
+                        app._on_codex_notification("turn/completed", {
+                            "threadId": "thread", "turn": {"id": phase, "status": "completed"}
+                        })
+
+                if phase == "typing":
+                    app._telegrams["other"].send_action = native_start
+                else:
+                    app._send.side_effect = native_start
+                if phase == "manual":
+                    app._dispatch_update("other", test_app.text_update(42, 1, "/resume"))
+                else:
+                    app._recover_interrupted_turns()
+                app.codex.start_turn.assert_not_called()
+                self.assertNotIn(sid, app._queues)
+                self.assertNotIn(sid, app._turn_claims)
+                if phase != "completed":
+                    self.assertEqual(app.sessions.get_in_flight(sid), phase)
+                    app.codex.steer_turn = Mock(return_value=phase)
+                    app._dispatch_update("other", test_app.text_update(43, 2, "follow up"))
+                    app.codex.steer_turn.assert_called_once_with("thread", phase, "follow up", ())
+                else:
+                    self.assertFalse(app._session_is_busy(session))
+                self.assertNotIn(sid, self.restart()._queues)
+
+    def test_auto_recovery_waits_for_active_goal_or_unknown_goal_state(self):
+        session = self.app.sessions.create_virtual(
+            "codex", self.root, 1, "codex-app-server", "thread", "other"
+        )
+        self.app.sessions.set_in_flight(session.session_id, 1, "old", "other")
+        self.app.codex.get_goal = Mock(side_effect=[
+            {"status": "active"}, CodexBackendError("unknown"), None,
+        ])
+        for _ in range(2):
+            self.app._recover_interrupted_turns()
+            self.app.codex.start_turn.assert_not_called()
+            self.assertIn("/goal", self.app._send.call_args.args[1])
+            self.assertEqual(self.app.sessions.get_in_flight(session.session_id), "old")
+        self.app._recover_interrupted_turns()
+        self.app.codex.start_turn.assert_called_once()
+        self.assertEqual(self.app.sessions.get_in_flight(session.session_id), "c1")
+
+    def test_only_legacy_recovery_leaves_no_paused_queue(self):
+        self.app.sessions.save_queue(self.sid, [PendingInput(1, RESUME_PROMPT).saved()])
+        app = self.restart()
+        app._recover_saved_work()
+        self.assertNotIn(self.sid, app._queues)
+        self.assertNotIn(self.sid, app._paused_queues)
+        self.assertNotIn(self.sid, self.restart()._queues)
+        app.headless.start_turn.assert_not_called()
+
+    def test_restart_drops_only_legacy_recovery_then_drains_real_messages(self):
+        saved = [PendingInput(1, text, bot_key="other", user_id=1)
+                 for text in ("first", RESUME_PROMPT)]
+        self.app.sessions.save_queue(self.sid, [
+            PendingInput(1, RESUME_PROMPT, bot_key="other").saved(),
+            *(item.saved() for item in saved),
+        ])
+        app = self.restart()
+        app._recover_saved_work()
+        self.assertEqual(app.sessions.pending_inputs()[self.sid], [i.saved() for i in saved])
+        app = self.restart()
+        app._recover_saved_work()
+        app._recover_interrupted_turns()
+        self.assertIn(self.sid, app._paused_queues)
+        app.headless.start_turn.assert_not_called()
+        app.headless.start_turn.side_effect = ["first-turn", "second-turn"]
+        app._handle_command(1, "drain", self.sid)
+        self.assertEqual(app.sessions.unfinished_route(self.sid), "other")
+        app._on_headless_event(self.sid, "first-turn", "completed", None)
+        self.assertEqual([c.args[1] for c in app.headless.start_turn.call_args_list],
+                         ["first", RESUME_PROMPT])
+        self.assertNotIn(self.sid, self.restart()._queues)
+
+    def test_drain_reports_blocker_and_preserves_all_inputs(self):
+        self.message("/drain")
+        self.assertIn("empty", self.app._send.call_args.args[1])
+        for item, reason in [
+            (PendingInput(1, "unknown sender"), "sender"),
+            (PendingInput(1, RESUME_PROMPT, media=({"photo": []},)), "sender"),
+            (PendingInput(1, "unknown bot", bot_key="missing", user_id=1), "Bot"),
+            (PendingInput(2, "different chat", user_id=1), "chat"),
+        ]:
+            records = [PendingInput(1, "valid", user_id=1).saved(), item.saved()]
+            self.app.sessions.save_queue(self.sid, records)
+            app = self.restart()
+            app._recover_saved_work()
+            app._handle_command(1, "drain", self.sid)
+            notice = app._send.call_args.args[1]
+            self.assertIn(reason, notice)
+            self.assertIn("#2", notice)
+            self.assertNotIn("/resume", notice)
+            self.assertEqual(app.sessions.pending_inputs()[self.sid], records)
+            self.assertIn(self.sid, app._paused_queues)
+            app.headless.start_turn.assert_not_called()
 
     def test_saved_answer_recovered_without_cli(self):
         self.finish()

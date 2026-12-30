@@ -1671,14 +1671,13 @@ class GatewayEventTests(unittest.TestCase):
             app = self.make_app(project, auto_resume=True)
             session = app.sessions.create_headless("pi", project, 1)
             app.sessions.set_in_flight(session.session_id, session.chat_id, "turn-1")
-            started: list[str] = []
-            app._start_session_turn = (  # type: ignore[method-assign]
-                lambda _chat, _session, text, _attachments=(): started.append(text)
-            )
+            app.headless.start_turn = mock.Mock(return_value="resumed")
             sent: list[str] = []
             app._send = lambda _chat, text: sent.append(text)  # type: ignore[method-assign]
             app._recover_interrupted_turns()
-            self.assertEqual(started, [RESUME_PROMPT])
+            app.headless.start_turn.assert_called_once()
+            self.assertEqual(app.headless.start_turn.call_args.args[1], RESUME_PROMPT)
+            self.assertEqual(app.sessions.get_in_flight(session.session_id), "resumed")
             self.assertIn("resumed automatically", sent[0])
 
     def test_unexpected_kill_marks_resumable_and_keeps_in_flight(self) -> None:
@@ -1724,10 +1723,7 @@ class GatewayEventTests(unittest.TestCase):
             app = self.make_app(project)
             session = app.sessions.create_headless("pi", project, 1)
             app.sessions.set_in_flight(session.session_id, session.chat_id, "turn-1")
-            started: list[str] = []
-            app._start_session_turn = (  # type: ignore[method-assign]
-                lambda _chat, _session, text, _attachments=(), *, resuming: started.append(text)
-            )
+            app.headless.start_turn = mock.Mock(return_value="resumed")
             sent: list[str] = []
             app._send = lambda _chat, text: sent.append(text)  # type: ignore[method-assign]
             app.handle_update({"message": {
@@ -1735,7 +1731,9 @@ class GatewayEventTests(unittest.TestCase):
                 "chat": {"id": 1, "type": "private"},
                 "text": "/resume",
             }})
-            self.assertEqual(started, [RESUME_PROMPT])
+            app.headless.start_turn.assert_called_once()
+            self.assertEqual(app.headless.start_turn.call_args.args[1], RESUME_PROMPT)
+            self.assertEqual(app.sessions.get_in_flight(session.session_id), "resumed")
             self.assertIn("Resuming", sent[0])
 
     def test_resume_without_pending_task_is_rejected(self) -> None:
